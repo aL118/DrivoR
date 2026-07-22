@@ -1,0 +1,7 @@
+defaults:
+  - sim_0.25_add_fixed
+  - _self_
+
+agent:
+  lr_args:
+    base_lr: 0.00002

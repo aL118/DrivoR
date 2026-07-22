@@ -36,7 +36,7 @@ EXPERIMENT=drivoR_nav2
 # Set BATCH_DATE_DIR to a date folder name (e.g. 2026-07-05) to submit a
 # separate navhard eval job for every run folder inside it (excluding
 # "evaluations"). Leave empty to fall back to the single $CHECKPOINT below.
-BATCH_DATE_DIR="2026-07-07"
+BATCH_DATE_DIR="2026-07-15"
 # --------------------------- OPTION: TOGGLE THIS ---------------------------
 
 CHECKPOINT_BASE=/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke
@@ -60,9 +60,8 @@ if [ -z "$SLURM_JOB_ID" ] && [ -n "$BATCH_DATE_DIR" ]; then
     exit 0
 fi
 
-: "${CHECKPOINT:=$CHECKPOINT_BASE/2026-07-07/sim_0.1_balanced/lightning_logs/version_7074273/checkpoints/epoch39-step51570.ckpt}"
-#/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke/2026-07-07/sim_0.1_replace/lightning_logs/version_7074272/checkpoints/epoch39-step51830.ckpt
-# /fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke/2026-07-07/sim_0.1_balanced/lightning_logs/version_7074273/checkpoints/epoch39-step51570.ckpt
+: "${CHECKPOINT:=$CHECKPOINT_BASE/2026-07-13/sim_0.25_add_fixed_db_12800_epoch_2/lightning_logs/version_7090323/checkpoints/epoch31-step51910.ckpt}"
+#/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke/2026-07-13/sim_0.25_add_fixed_db_12800_epoch_2/lightning_logs/version_7090323/checkpoints/epoch31-step51910.ckpt
 
 MODEL_NAME=$(basename $(dirname $(dirname $(dirname $(dirname $CHECKPOINT)))))
 TRAIN_DATE=$(basename $(dirname $(dirname $(dirname $(dirname $(dirname $CHECKPOINT))))))

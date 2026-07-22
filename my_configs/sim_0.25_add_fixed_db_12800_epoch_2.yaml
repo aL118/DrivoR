@@ -1,0 +1,11 @@
+defaults:
+  - sim_0.25_add_fixed_db_12800
+  - _self_
+
+trainer:
+  params:
+    max_epochs: 32
+
+agent:
+  scheduler_args:
+    num_epochs: 2   # schedule spans the 2 finetune epochs (400 steps), not 10

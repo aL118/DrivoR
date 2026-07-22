@@ -1,0 +1,13 @@
+defaults:
+  - sim_0.25_add_fixed
+  - _self_
+
+train_test_split:
+  scene_filter:
+    max_samples: 12800
+
+agent:
+  scheduler_args:
+    dataset_size: 16000   # 12800 real + 3200 sim (add mode) per epoch
+  lr_args:
+    base_lr: 0.00002

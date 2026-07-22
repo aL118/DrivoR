@@ -1,0 +1,64 @@
+defaults:
+  - sim_0.25_add_0.5196_7_8_26
+  - _self_
+
+agent:
+  lr_args:
+    base_lr: 0.00005
+  scheduler_args:
+    # Size the ramp+cosine schedule to the actual finetune, not the default
+    # 85k-sample x max_epochs pretraining run. The finetune resumes at
+    # epoch 30 of max_epochs=40 (10 epochs) over 3200 samples/epoch
+    # (2560 real + 640 sim), i.e. 400 optimizer steps total: 40-step warmup
+    # then cosine decay to 0. Without this the whole run sits inside the
+    # first 10% of a 4252-step warmup and LR never exceeds ~1e-5.
+    num_epochs: 10
+    dataset_size: 3200
+
+
+
+# Done — I found two genuine bugs that explain exactly the metrics you flagged, fixed one in code,
+#   and prepared a corrected config for the other. Here's the full picture.
+
+#   Why val/l2, lost_score, and the hit rates trend the wrong way
+
+#   Bug 1 — the score head is trained on garbage labels for sim samples. compute_score
+#   (navsim/agents/drivoR/drivor_agent.py:217-225) deliberately skips sim samples (no metric cache)
+#   and leaves their target_scores all-zero. But DrivoRLoss.score_loss applied BCE over the entire
+#   batch with no mask — so for the ~20% sim rows in your batches, the score head was being taught
+#   "every proposal scores 0 on every submetric." That's pure label noise pushed into the ranking
+#   head, and it's why val/score_hit_rate fell from 0.108 → 0.052 and val/top_5_score_hit_rate from
+#   0.33 → 0.19 during finetuning. I fixed this in drivor_loss.py: the six sub-score BCEs are now
+#   weighted by a validity mask (rows with nonzero PDM targets), and I unit-tested that the masked
+#   full-batch loss exactly equals computing on real rows only, that sim-row logits no longer
+#   influence the loss, and that an all-sim batch yields 0 rather than NaN. I also fixed the
+#   train/score metric, which was diluted by the zero sim rows.
+
+#   Bug 2 — the entire finetune ran inside the LR warmup ramp. The scheduler sizes itself from
+#   scheduler_args.dataset_size: 85000 (the pretraining dataset) × max_epochs: 40, giving a
+#   4,252-step warmup. Your finetune is 400 steps total (3200 samples/epoch ÷ 80 global batch × 10
+#   epochs — it resumes at epoch 30 of 40 from the pretrained checkpoint). Actual LR from
+#   tensorboard: 1e-6 ramping to only 1e-5, monotonically increasing, never reaching your configured
+#   1e-4 and never decaying. This also explains why val/l2 rises monotonically and the hit rates dip
+#   mid-run: the LR is highest at the very end, with no cool-down — and why continue10 (10 more
+#   epochs, LR still climbing, corruption still active) dropped to 0.5098. I created
+#   my_configs/sim_0.25_add_fixed.yaml overriding scheduler_args: {num_epochs: 10, dataset_size:
+#   3200} and base_lr: 5e-5, and verified via hydra compose: 400 steps, 40-step warmup, peak LR
+#   5.6e-5, cosine decay to 0. I chose 5e-5 rather than 1e-4 because your 0.5196 was achieved at
+#   ~5e-6 average — a proper decayed schedule at ~5.6e-5 peak is already a 10× effective increase.
+
+#   Other things you should know
+
+#   - Your noise floor is ~±0.005. test_val reran the 0.5196 recipe with only the val-check frequency changed and got 0.5141. So 0.5196 vs 0.5104 pretrained is real but
+#   modest, and sweep deltas smaller than ~0.005 aren't signal — worth 2–3 seeds on any winner. The sim data itself does help: test_realonly (same recipe,
+#   sim_data_ratio=0) got 0.5087.
+#   - "Best" checkpoint selection is currently meaningless. val/score_epoch is rank-0-only score divided by 8 via the all-reduce and sits flat at 0.115±0.0003, so
+#   ModelCheckpoint is picking on noise. Your evals use the last epoch anyway, so this isn't hurting you yet.
+#   - Where the remaining navhard points are: stage-2 two_frame_extended_comfort (0.41) and lane_keeping (0.57) are by far the weakest subscores. Notably, neither is a
+#   target the score head trains on (score_loss covers NOC/DAC/TTC/progress/DDC/history-comfort only) — adding lane-keeping/extended-comfort to the trained subscores, or
+#   a comfort-aware trajectory loss, is the biggest structural lever after these fixes.
+#   - You're finetuning on only 2560 real samples of the ~85k available (max_samples: 2560). With the LR and label bugs fixed, scaling that up is the cheapest next
+#   experiment.
+
+#   To launch: set CONFIG_NAME=sim_0.25_add_fixed in scripts/training/run_drivoR_training.sh and run it — I didn't submit the sbatch job myself since it claims 8 GPUs for
+#   24h. Happy to kick it off if you want.

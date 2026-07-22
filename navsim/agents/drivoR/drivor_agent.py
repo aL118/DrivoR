@@ -321,12 +321,12 @@ class DrivoRAgent(AbstractAgent):
 
     def get_training_callbacks(self):
 
-        checkpoint_cb_best = ModelCheckpoint(save_top_k=1,
-                                        monitor='val/score_epoch',
-                                        filename='best-epoch{epoch}-step{step}',
-                                        auto_insert_metric_name=False,
-                                        mode="max"
-                                        )
+        # checkpoint_cb_best = ModelCheckpoint(save_top_k=1,
+        #                                 monitor='val/score_epoch',
+        #                                 filename='best-epoch{epoch}-step{step}',
+        #                                 auto_insert_metric_name=False,
+        #                                 mode="max"
+        #                                 )
 
         checkpoint_cb = ModelCheckpoint(save_last=False, filename='epoch{epoch}-step{step}',
                                         auto_insert_metric_name=False, save_on_train_epoch_end=True)
@@ -336,7 +336,7 @@ class DrivoRAgent(AbstractAgent):
                                             log_weight_decay=False)
         
         if self.progress_bar:
-            return [checkpoint_cb_best, checkpoint_cb, lr_monitor]
+            return [checkpoint_cb, lr_monitor]
         else:
             progress_bar = LitProgressBar()
-            return [checkpoint_cb_best, checkpoint_cb, progress_bar, lr_monitor]
+            return [checkpoint_cb, progress_bar, lr_monitor]

@@ -1,0 +1,9 @@
+defaults:
+  - sim_0.25_add_0.5196_7_8_26
+  - _self_
+
+sim_data_ratio: 1
+
+agent:
+  scheduler_args:
+    dataset_size: 5120

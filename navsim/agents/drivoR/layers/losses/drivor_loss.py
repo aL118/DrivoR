@@ -150,7 +150,7 @@ class DrivoRLoss(torch.nn.Module):
 
 
     def score_loss(self, pred_logit, pred_logit2, agents_state, pred_area_logits, target_scores, gt_states, gt_valid,
-                   gt_ego_areas, l2_distance):
+                   gt_ego_areas, l2_distance, valid_mask=None):
 
 
         pred_ce_loss = 0
@@ -192,7 +192,18 @@ class DrivoRLoss(torch.nn.Module):
         gt_driving_direction_compliance = gt_driving_direction_compliance.squeeze(-1)
         gt_comfort = gt_comfort.squeeze(-1)
 
-        da_loss = F.binary_cross_entropy_with_logits(drivable_area_compliance, gt_drivable_area_compliance.to(dtype))
+        # Sim samples have no metric cache: their target_scores rows are all zero,
+        # not real labels. Training the score head on them teaches it to predict 0
+        # for every proposal, which corrupts proposal ranking on real data too.
+        # valid_mask (b,) marks rows with genuine PDM scores; weight the BCEs so
+        # unscored rows contribute nothing.
+        if valid_mask is None:
+            valid_mask = drivable_area_compliance.new_ones(drivable_area_compliance.shape[0])
+        row_weight = valid_mask.to(dtype)[:, None].expand_as(drivable_area_compliance)
+        row_denom = row_weight.sum().clamp(min=1.0)
+
+        da_loss = F.binary_cross_entropy_with_logits(
+            drivable_area_compliance, gt_drivable_area_compliance.to(dtype), row_weight, reduction='sum') / row_denom
 
 
         # print("gt_time_to_collision_within_bound:", gt_time_to_collision_within_bound.shape)
@@ -202,23 +213,23 @@ class DrivoRLoss(torch.nn.Module):
         # gt_time_to_collision_within_bound: torch.Size([16, 64])
         # time_to_collision_within_bound: torch.Size([16, 64])
 
-        mask_valid_ttc = (gt_time_to_collision_within_bound != 2.0).float()
+        mask_valid_ttc = (gt_time_to_collision_within_bound != 2.0).float() * row_weight
         ttc_loss =F.binary_cross_entropy_with_logits(time_to_collision_within_bound, gt_time_to_collision_within_bound.to(dtype),  mask_valid_ttc, reduction='sum')/mask_valid_ttc.sum().clamp(min=1.0)
         # print("F.binary_cross_entropy_with_logits(time_to_collision_within_bound, gt_time_to_collision_within_bound.to(dtype), reduction='none').shape:", F.binary_cross_entropy_with_logits(time_to_collision_within_bound, gt_time_to_collision_within_bound.to(dtype), reduction='none').shape)
         # print("mask_valid_ttc.shape:", mask_valid_ttc.shape)
 
         # print("gt_no_at_fault_collisions:", gt_no_at_fault_collisions)
         noc_gt = three_to_two_classes(gt_no_at_fault_collisions.to(dtype))
-        noc_loss = F.binary_cross_entropy_with_logits(no_at_fault_collisions, noc_gt)
-        progress_loss = F.binary_cross_entropy_with_logits(ego_progress, gt_ego_progress.to(dtype))
+        noc_loss = F.binary_cross_entropy_with_logits(no_at_fault_collisions, noc_gt, row_weight, reduction='sum') / row_denom
+        progress_loss = F.binary_cross_entropy_with_logits(ego_progress, gt_ego_progress.to(dtype), row_weight, reduction='sum') / row_denom
 
         # print("gt_driving_direction_compliance:", gt_driving_direction_compliance)
         ddc_gt = three_to_two_classes(gt_driving_direction_compliance.to(dtype))
 
-        ddc_loss = F.binary_cross_entropy_with_logits(driving_direction_compliance, ddc_gt)
+        ddc_loss = F.binary_cross_entropy_with_logits(driving_direction_compliance, ddc_gt, row_weight, reduction='sum') / row_denom
 
         # imi_loss = F.cross_entropy(imi, l2_distance.sum((-2, -1)).softmax(1))
-        comfort_loss = F.binary_cross_entropy_with_logits(comfort, gt_comfort.to(dtype))
+        comfort_loss = F.binary_cross_entropy_with_logits(comfort, gt_comfort.to(dtype), row_weight, reduction='sum') / row_denom
 
         sub_score_loss = [da_loss, ttc_loss, noc_loss, progress_loss, ddc_loss, comfort_loss]
 
@@ -290,10 +301,15 @@ class DrivoRLoss(torch.nn.Module):
         l2_distance =  -((proposals.detach() - target_trajectory[:, None]) ** 2) / 0.5 # b,64,8,8
         
         if "pred_logit" in pred.keys() and target_scores is not None:
+            # Rows whose target_scores are all zero were never PDM-scored
+            # (sim samples and metric-cache misses) — exclude them from the
+            # score-head loss.
+            score_valid_mask = (target_scores.abs().sum(dim=(1, 2)) > 0).float()
             sub_score_loss, final_score_loss, pred_ce_loss, pred_l1_loss, pred_area_loss = self.score_loss(
                 pred["pred_logit"], pred["pred_logit2"],
                 pred["pred_agents_states"], pred["pred_area_logit"]
-                , target_scores, gt_states, gt_valid, gt_ego_areas, l2_distance.detach())
+                , target_scores, gt_states, gt_valid, gt_ego_areas, l2_distance.detach(),
+                valid_mask=score_valid_mask)
         else:
             sub_score_loss = final_score_loss = pred_ce_loss = pred_l1_loss = pred_area_loss = 0
 
@@ -325,12 +341,11 @@ class DrivoRLoss(torch.nn.Module):
 
         pdm_score = pred["pdm_score"].detach()
         top_proposals = torch.argmax(pdm_score, dim=1)
-        score = final_scores[np.arange(len(final_scores)), top_proposals].mean()
         # Average only over scored (real) items; sim samples stay zero and
         # should not dilute the metric.
-        # TODO: if best_scores mask does not impact score, uncomment and replace
-        # scored_mask = real_mask.bool() if real_mask is not None else (best_scores > 0)
         scored_mask = best_scores > 0
+        chosen_scores = final_scores[np.arange(len(final_scores)), top_proposals]
+        score = chosen_scores[scored_mask].mean() if scored_mask.any() else chosen_scores.mean()
         best_score = best_scores[scored_mask].mean() if scored_mask.any() else best_scores.new_tensor(0.0)
 
         if sub_score_loss == 0:
