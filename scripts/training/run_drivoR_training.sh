@@ -11,13 +11,13 @@
 #SBATCH --cpus-per-task=32
 
 ## GAMMA training config
-#SBATCH --time=24:00:00     
+#SBATCH --time=12:00:00     
 #SBATCH --qos=huge-long                                    
 #SBATCH --account=gamma
 #SBATCH --partition=gamma
 
 # --------------------------- UPDATE THIS ---------------------------
-CONFIG_NAME=sim_0.25_add_continue10
+CONFIG_NAME=sim_0.75_add_matrix
 # --------------------------- UPDATE THIS ---------------------------
 
 SCRIPT_PATH=$(readlink -f "$0")

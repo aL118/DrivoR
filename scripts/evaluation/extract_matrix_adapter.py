@@ -17,15 +17,15 @@ from torchvision import transforms
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from navsim.agents.drivoR.matrix_adapter import MatrixAdapter
 
-CHECKPOINT = '/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke/5-18_5-24/adapt_matrix/lightning_logs/version_6861420/checkpoints/last.ckpt'
+CHECKPOINT = '/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke/2026-07-21/sim_0.25_add_matrix/lightning_logs/version_7118919/checkpoints/epoch39-step51910.ckpt'
 INPUT = '/fs/nexus-projects/sim2real/aliu/navsim/scripts/evaluation/images/test_images'
-OUTPUT = '/fs/nexus-projects/sim2real/aliu/DrivoR/scripts/evaluation/adapted_images/adapt_matrix'
+OUTPUT = '/fs/nexus-projects/sim2real/aliu/DrivoR/scripts/evaluation/adapted_images/sim_0.25_add_matrix'
 SAVE_ADAPTER = None  # set to a path like 'adapter_weights.pt' to save adapter weights separately
 LIMIT = 1
 SAVE_SIDE_BY_SIDE = True  # save original and adapted image side by side
 
 # "real", "virtual", or None (all images under INPUT)
-DOMAIN = "virtual"
+DOMAIN = "real"
 
 # None  → run top TOP_RANKS modes, each saved in its own subfolder rank1/, rank2/, ...
 # int   → run only that rank (1-indexed)

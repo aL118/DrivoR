@@ -25,12 +25,13 @@ if _DRIVOR_ROOT not in sys.path:
 import logging
 import os
 import pickle
+import re
 import traceback
 import uuid
 from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 import pprint
 
 import hydra
@@ -43,7 +44,7 @@ from nuplan.common.actor_state.state_representation import StateSE2
 from nuplan.common.geometry.convert import relative_to_absolute_poses
 from nuplan.planning.script.builders.logging_builder import build_logger
 from nuplan.planning.utils.multithreading.worker_utils import worker_map
-from omegaconf import DictConfig
+from omegaconf import DictConfig, open_dict
 from torch.utils.data import DataLoader
 
 from navsim.agents.abstract_agent import AbstractAgent
@@ -65,6 +66,20 @@ logger = logging.getLogger(__name__)
 
 CONFIG_PATH = "config/pdm_scoring"
 CONFIG_NAME = "default_run_pdm_score_gpu"
+
+
+def detect_use_matrix_adapter(checkpoint_path: str) -> Optional[bool]:
+    """
+    Inspect that config to determine whether the checkpoint was trained with
+    MatrixAdapter (vs V2RAdapter). Returns None if it can't be found/parsed.
+    """
+    config_path = Path(checkpoint_path).resolve().parents[3] / "code" / "hydra" / "config.yaml"
+    if not config_path.is_file():
+        return None
+    match = re.search(r"^\s{4}use_matrix_adapter:\s*(true|false)", config_path.read_text(), re.MULTILINE)
+    if match is None:
+        return None
+    return match.group(1) == "true"
 
 
 def run_pdm_score(args: List[Dict[str, Union[List[str], DictConfig]]]) -> List[pd.DataFrame]:
@@ -221,6 +236,10 @@ def main(cfg: DictConfig) -> None:
     os.makedirs(dump_root, exist_ok=True)
     dump_path = os.path.join(dump_root, f"{timestamp}.pkl")
     print(f'Subscore/Trajectories saved to {dump_path}')
+
+    with open_dict(cfg):
+        cfg.agent.config.use_matrix_adapter = detect_use_matrix_adapter(cfg.agent.checkpoint_path) or False
+
     # gpu inference
     agent: AbstractAgent = instantiate(cfg.agent)
     agent.initialize()

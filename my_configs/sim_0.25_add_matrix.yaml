@@ -1,0 +1,7 @@
+defaults:
+  - sim_0.25_add_0.5196_7_8_26
+  - _self_
+
+agent:
+  config:
+    use_matrix_adapter: true
