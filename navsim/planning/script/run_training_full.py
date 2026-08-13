@@ -18,7 +18,13 @@ import pytorch_lightning as pl
 from navsim.agents.abstract_agent import AbstractAgent
 from navsim.common.dataclasses import SceneFilter
 from navsim.common.dataloader import SceneLoader
-from navsim.planning.training.dataset import CacheOnlyDataset, Dataset, RealDatasetWrapper, SimDatasetWrapper
+from navsim.planning.training.dataset import (
+    CacheOnlyDataset,
+    Dataset,
+    RasterizedDatasetWrapper,
+    RealDatasetWrapper,
+    SimDatasetWrapper,
+)
 from torch.utils.data import ConcatDataset
 from navsim.planning.training.agent_lightning_module import AgentLightningModule
 
@@ -96,9 +102,10 @@ def build_datasets(cfg: DictConfig, agent: AbstractAgent) -> Tuple[Dataset, Data
 
     # Cap the real training set to max_samples
     max_samples = train_scene_filter.max_samples
+    capped_real_indices = None  # None = every real scene from train_scene_loader is used
     if max_samples is not None and max_samples < len(train_data):
-        real_indices = torch.randperm(len(train_data))[:max_samples].tolist()
-        train_data = torch.utils.data.Subset(train_data, real_indices)
+        capped_real_indices = torch.randperm(len(train_data))[:max_samples].tolist()
+        train_data = torch.utils.data.Subset(train_data, capped_real_indices)
 
     # Optionally mix in sim data. sim_data_ratio > 0 enables this path.
     sim_data_ratio = cfg.get("sim_data_ratio", 0.0)
@@ -151,6 +158,29 @@ def build_datasets(cfg: DictConfig, agent: AbstractAgent) -> Tuple[Dataset, Data
             raise ValueError(f"sim_data_mode must be 'replace', 'add', or 'balanced', got {sim_data_mode!r}")
         logger.info(f"Mixing {n_sim} sim samples with {n_real} real samples (ratio={sim_data_ratio})")
         train_data = ConcatDataset([train_data, sim_dataset])
+
+    # Optionally add a rasterized twin of every real training scene: same tokens,
+    # targets, lidar, and annotations as their real-camera counterpart (so they
+    # keep a valid PDM metric-cache entry and stay eligible for scoring -- see
+    # RasterizedDatasetWrapper), only the camera images are replaced with a
+    # 3D-rasterized rendering (navsim.visualization.raster.render_rasterized_views).
+    # Mirrors exactly the (possibly max_samples-capped) real scenes actually used
+    # for training above, computed before sim mixing was mixed in, not every scene
+    # in the log split and not the sim samples.
+    raster_cfg = cfg.get("rasterization", None)
+    if raster_cfg is not None and raster_cfg.get("enabled", False):
+        rasterized_dataset = RasterizedDatasetWrapper(Dataset(
+            scene_loader=train_scene_loader,
+            feature_builders=agent.get_feature_builders(),
+            target_builders=agent.get_target_builders(),
+            cache_path=cfg.get("rasterized_cache_path", None),
+            force_cache_computation=cfg.get("force_rasterized_cache_computation", False),
+            rasterize_cameras=True,
+        ))
+        if capped_real_indices is not None:
+            rasterized_dataset = torch.utils.data.Subset(rasterized_dataset, capped_real_indices)
+        logger.info(f"Adding {len(rasterized_dataset)} rasterized-real samples to training set")
+        train_data = ConcatDataset([train_data, rasterized_dataset])
 
     return train_data, val_data
 
@@ -207,6 +237,8 @@ def main(cfg: DictConfig) -> None:
     logger.info("  real data: log=%s  blobs=%s", cfg.navsim_log_path, cfg.sensor_blobs_path)
     if cfg.get("sim_log_path"):
         logger.info("  sim data:  log=%s  blobs=%s  ratio=%s", cfg.sim_log_path, cfg.get("sim_sensor_path") or cfg.sensor_blobs_path, cfg.get("sim_data_ratio"))
+    if cfg.get("rasterization", {}).get("enabled", False):
+        logger.info("  rasterized data: rendered live from log=%s", cfg.navsim_log_path)
     train_dataloader = DataLoader(train_data, **cfg.dataloader.params, shuffle=True,drop_last=True)
     logger.info("Num training samples: %d", len(train_data))
     val_dataloader = DataLoader(val_data, **cfg.dataloader.params, shuffle=False,drop_last=True)

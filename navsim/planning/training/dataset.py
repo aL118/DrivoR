@@ -10,12 +10,13 @@ from tqdm import tqdm
 
 from navsim.common.dataloader import SceneLoader
 from navsim.planning.training.abstract_feature_target_builder import AbstractFeatureBuilder, AbstractTargetBuilder
+from navsim.visualization.raster import rasterize_agent_input_cameras
 
 logger = logging.getLogger(__name__)
 
 
 class RealDatasetWrapper(torch.utils.data.Dataset):
-    """Wraps a dataset and injects ``real=True`` into every feature dict."""
+    """Wraps a dataset and injects ``real=True``, ``is_rasterized=False`` into every feature dict."""
 
     def __init__(self, dataset: torch.utils.data.Dataset):
         self._dataset = dataset
@@ -27,11 +28,16 @@ class RealDatasetWrapper(torch.utils.data.Dataset):
         result = self._dataset[idx]
         features = result[0]
         features["real"] = torch.tensor(True)
+        # Always set, even though False here: DataLoader's default collate builds a
+        # batch from the *first* sample's keys, so if this key were only present on
+        # RasterizedDatasetWrapper samples, a shuffled batch could KeyError on any
+        # non-rasterized sample whenever one happens to land first.
+        features["is_rasterized"] = torch.tensor(False)
         return result
 
 
 class SimDatasetWrapper(torch.utils.data.Dataset):
-    """Wraps a dataset and injects ``real=False`` into every feature dict."""
+    """Wraps a dataset and injects ``real=False``, ``is_rasterized=False`` into every feature dict."""
 
     def __init__(self, dataset: torch.utils.data.Dataset):
         self._dataset = dataset
@@ -43,6 +49,33 @@ class SimDatasetWrapper(torch.utils.data.Dataset):
         result = self._dataset[idx]
         features = result[0]
         features["real"] = torch.tensor(False)
+        features["is_rasterized"] = torch.tensor(False)  # see RealDatasetWrapper's comment
+        return result
+
+
+class RasterizedDatasetWrapper(torch.utils.data.Dataset):
+    """
+    Wraps a dataset built with ``Dataset(..., rasterize_cameras=True)`` and injects
+    ``real=True`` (these are real scenes -- same tokens, targets, lidar, and
+    annotations as their real-camera counterpart, so they DO have a valid PDM
+    metric-cache entry and should still be scored) plus ``is_rasterized=True``
+    (so the model can route their images through the same domain adapter used for
+    sim images, since a rasterized rendering is not photoreal like a real camera
+    frame). See drivor_model.py's adapter routing and drivor_agent.py's
+    compute_score for where these two flags are read.
+    """
+
+    def __init__(self, dataset: torch.utils.data.Dataset):
+        self._dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    def __getitem__(self, idx: int):
+        result = self._dataset[idx]
+        features = result[0]
+        features["real"] = torch.tensor(True)
+        features["is_rasterized"] = torch.tensor(True)
         return result
 
 
@@ -173,11 +206,13 @@ class Dataset(torch.utils.data.Dataset):
         cache_path: Optional[str] = None,
         force_cache_computation: bool = False,
         append_token_to_batch: bool = False,
+        rasterize_cameras: bool = False,
     ):
         super().__init__()
         self._scene_loader = scene_loader
         self._feature_builders = feature_builders
         self._target_builders = target_builders
+        self._rasterize_cameras = rasterize_cameras
 
         self._cache_path: Optional[Path] = Path(cache_path) if cache_path else None
         self._force_cache_computation = force_cache_computation
@@ -224,6 +259,8 @@ class Dataset(torch.utils.data.Dataset):
 
         scene = self._scene_loader.get_scene_from_token(token)
         agent_input = scene.get_agent_input()
+        if self._rasterize_cameras:
+            rasterize_agent_input_cameras(scene, agent_input)
 
         metadata = scene.scene_metadata
         token_path = self._cache_path / metadata.log_name / metadata.initial_token
@@ -313,6 +350,8 @@ class Dataset(torch.utils.data.Dataset):
         else:
             scene = self._scene_loader.get_scene_from_token(self._scene_loader.tokens[idx])
             agent_input = self._scene_loader.get_agent_input_from_token(self._scene_loader.tokens[idx])
+            if self._rasterize_cameras:
+                rasterize_agent_input_cameras(scene, agent_input)
             for builder in self._feature_builders:
                 features.update(builder.compute_features(agent_input))
             for builder in self._target_builders:

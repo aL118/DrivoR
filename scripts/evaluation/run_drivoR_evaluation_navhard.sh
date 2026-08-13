@@ -36,7 +36,7 @@ EXPERIMENT=drivoR_nav2
 # Set BATCH_DATE_DIR to a date folder name (e.g. 2026-07-05) to submit a
 # separate navhard eval job for every run folder inside it (excluding
 # "evaluations"). Leave empty to fall back to the single $CHECKPOINT below.
-BATCH_DATE_DIR="2026-07-22"
+BATCH_DATE_DIR="2026-08-05"
 # --------------------------- OPTION: TOGGLE THIS ---------------------------
 
 CHECKPOINT_BASE=/fs/nexus-projects/sim2real/aliu/DrivoR/exp/ke

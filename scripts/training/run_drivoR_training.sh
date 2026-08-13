@@ -17,7 +17,7 @@
 #SBATCH --partition=gamma
 
 # --------------------------- UPDATE THIS ---------------------------
-CONFIG_NAME=sim_0.75_add_matrix
+CONFIG_NAME=rasterization_v3_bigger
 # --------------------------- UPDATE THIS ---------------------------
 
 SCRIPT_PATH=$(readlink -f "$0")

@@ -1,0 +1,7 @@
+defaults:
+  - rasterization_v2_nosim
+  - _self_
+
+train_test_split:
+  scene_filter:
+    max_samples: 12800

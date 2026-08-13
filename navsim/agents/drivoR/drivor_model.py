@@ -1,5 +1,4 @@
 from typing import Dict
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -203,55 +202,65 @@ class DrivoRModel(nn.Module):
 
             scene_tokens = self.scene_embeds.repeat(batch_size, 1, 1, 1)
 
-            # ── V2R adapter: translate sim images into real-image space ──────────
-            # `real` is a (B,) integer tensor: 1 = real sample, 0 = sim sample.
-            # Real samples have no trainable parameters in their forward path
-            # (adapter is skipped), so we run their backbone pass under no_grad
-            # to avoid paying gradient-checkpointing cost for 75% of the batch.
+            # ── V2R adapter: translate non-photoreal images into real-image space ──
+            # `real` is a (B,) bool/int tensor: True/1 = real camera pixels, False/0 =
+            # sim. `is_rasterized` is a (B,) bool tensor set by RasterizedDatasetWrapper:
+            # True = 3D-rasterized rendering of a real scene. Rasterized samples keep
+            # `real=True` (same token/targets/lidar as their real-camera counterpart,
+            # so they still have a valid PDM metric-cache entry and must stay eligible
+            # for scoring in drivor_agent.compute_score) but are not photoreal, so they
+            # also need the adapter, same as sim. Samples that skip the adapter (no
+            # trainable parameters in their forward path) run their backbone pass
+            # under no_grad to avoid paying gradient-checkpointing cost for them.
             if self._config.get("use_adapter", False):
                 real = features.get(
                     "real", torch.ones(batch_size, dtype=torch.long, device=img.device)
                 )
-                sim_mask = (real == 0)
+                is_rasterized = features.get(
+                    "is_rasterized", torch.zeros(batch_size, dtype=torch.bool, device=img.device)
+                )
+                translate_mask = (real == 0) | is_rasterized.bool()
                 B_img, N_img, C_img, H_img, W_img = img.shape
 
-                # When backbone is frozen, real images produce no gradient — skip
-                # gradient checkpointing overhead by running them under no_grad.
-                # When backbone is trainable, real images must run with grad enabled.
+                # When backbone is frozen, passthrough images produce no gradient —
+                # skip gradient checkpointing overhead by running them under no_grad.
+                # When backbone is trainable, they must run with grad enabled.
                 _freeze_all = self._config.get("freeze_all_except_adapter", False)
 
-                if not sim_mask.any():
-                    # All real — adapter not involved.
+                if not translate_mask.any():
+                    # Nothing needs translation — adapter not involved.
                     ctx = torch.no_grad() if _freeze_all else torch.enable_grad()
                     with ctx:
                         image_scene_tokens = self.image_backbone(img, scene_tokens)
                 else:
-                    sim_idx = sim_mask.nonzero(as_tuple=False).view(-1)
+                    translate_idx = translate_mask.nonzero(as_tuple=False).view(-1)
 
-                    # Apply adapter to sim images only.
-                    sim_flat = img[sim_idx].reshape(len(sim_idx) * N_img, C_img, H_img, W_img)
-                    sim_img = self.adapter(sim_flat.contiguous()).view(len(sim_idx), N_img, C_img, H_img, W_img)
+                    # Apply adapter to sim/rasterized images only.
+                    translate_flat = img[translate_idx].reshape(len(translate_idx) * N_img, C_img, H_img, W_img)
+                    translated_img = self.adapter(translate_flat.contiguous()).view(
+                        len(translate_idx), N_img, C_img, H_img, W_img
+                    )
 
-                    # Sim path: needs gradient for adapter backprop.
-                    sim_tokens = self.image_backbone(sim_img, scene_tokens[sim_idx])
+                    # Translated path: needs gradient for adapter backprop.
+                    translated_tokens = self.image_backbone(translated_img, scene_tokens[translate_idx])
 
-                    real_mask = ~sim_mask
-                    if real_mask.any():
-                        real_idx = real_mask.nonzero(as_tuple=False).view(-1)
+                    passthrough_mask = ~translate_mask
+                    if passthrough_mask.any():
+                        passthrough_idx = passthrough_mask.nonzero(as_tuple=False).view(-1)
                         ctx = torch.no_grad() if _freeze_all else torch.enable_grad()
                         with ctx:
-                            real_tokens = self.image_backbone(img[real_idx], scene_tokens[real_idx])
+                            passthrough_tokens = self.image_backbone(img[passthrough_idx], scene_tokens[passthrough_idx])
 
                         # Reconstruct full batch in original order.
                         image_scene_tokens = torch.zeros(
-                            batch_size, *sim_tokens.shape[1:],
-                            device=img.device, dtype=sim_tokens.dtype
+                            batch_size, *translated_tokens.shape[1:],
+                            device=img.device, dtype=translated_tokens.dtype
                         )
-                        image_scene_tokens = image_scene_tokens.index_put((real_idx,), real_tokens)
-                        image_scene_tokens = image_scene_tokens.index_put((sim_idx,), sim_tokens)
+                        image_scene_tokens = image_scene_tokens.index_put((passthrough_idx,), passthrough_tokens)
+                        image_scene_tokens = image_scene_tokens.index_put((translate_idx,), translated_tokens)
                     else:
-                        # All sim.
-                        image_scene_tokens = sim_tokens
+                        # Everything needed translation.
+                        image_scene_tokens = translated_tokens
             else:
                 image_scene_tokens = self.image_backbone(img, scene_tokens)
 

@@ -5,19 +5,19 @@
 #SBATCH --error=/fs/nexus-projects/sim2real/aliu/DrivoR/my_dump/%x.out.%j
 
 ## Scale ntasks with gpus
-#SBATCH --mem=240gb
-#SBATCH --gres=gpu:rtxa5000:8
+#SBATCH --mem=32gb
+#SBATCH --gres=gpu:rtxa5000:1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=32
+#SBATCH --cpus-per-task=8
 
 ## GAMMA training config
-#SBATCH --time=24:00:00     
-#SBATCH --qos=huge-long                                    
+#SBATCH --time=01:00:00
+#SBATCH --qos=huge-long
 #SBATCH --account=gamma
 #SBATCH --partition=gamma
 
 # --------------------------- UPDATE THIS ---------------------------
-CONFIG_NAME=sim_0.25_add_debug
+CONFIG_NAME=rasterization_v1
 # --------------------------- UPDATE THIS ---------------------------
 
 SCRIPT_PATH=$(readlink -f "$0")
@@ -45,6 +45,11 @@ export NAVSIM_TRAIN_METRIC_CACHE="$HOME/navsim/metric_cache_trainval"
 export HYDRA_FULL_ERROR=1
 export PYTHONUNBUFFERED=1
 
+# Dump ~10 model-input images (see drivor_model.py's DEBUG blocks) to check the
+# rasterization change actually reaches the model.
+export DRIVOR_SAVE_IMAGES=1
+export DRIVOR_SAVE_IMAGES_MAX=10
+
 # Change to DrivoR root so relative backbone weight paths in drivoR.yaml resolve correctly
 cd $NAVSIM_DEVKIT_ROOT
 
@@ -56,7 +61,12 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training_full.py \
     --config-path $NAVSIM_DEVKIT_ROOT/my_configs \
     --config-name $CONFIG_NAME \
     'hydra.searchpath=[pkg://navsim.planning.script.config.common,pkg://navsim.planning.script.config.training]' \
-    experiment_name=$EXPERIMENT
+    experiment_name=$EXPERIMENT \
+    +trainer.params.devices=1 \
+    trainer.params.strategy=auto \
+    trainer.params.limit_train_batches=1 \
+    trainer.params.limit_val_batches=1 \
+    agent.num_gpus=1
 
 # Kick off warmup eval on the last epoch checkpoint
 CKPT_DIR=$EXP_ROOT/ke/$EXPERIMENT/$CONFIG_NAME/lightning_logs/version_$SLURM_JOB_ID/checkpoints
