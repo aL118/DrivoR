@@ -20,3 +20,7 @@ __pycache__/
 **/lightning_logs
 **/adapted_images
 **/rasterized_images
+**/data
+
+*.mp4
+cookies.txt

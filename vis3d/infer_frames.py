@@ -1,0 +1,109 @@
+import argparse
+import json
+import os
+from pathlib import Path
+
+import cv2
+import numpy as np
+from pycocotools import mask as mask_utils
+from tqdm import tqdm
+
+from grounding_sam import GroundingSAM, plot_masks_and_boxes
+
+ROOT = Path(__file__).resolve().parents[0]
+
+# Same category vocabulary used for nuScenes (infer_nuscenes.py) - fits driving footage generally.
+DEFAULT_CATEGORIES = [
+    'pedestrian', 'animal', 'car', 'motorcycle', 'bicycle', 'bus', 'truck',
+    'construction', 'emergency', 'trailer', 'barrier', 'trafficcone',
+    'pushable_pullable', 'debris', 'bicycle_rack',
+]
+
+COLOR_PALETTE = {
+    'animal': [102, 220, 225], 'barrier': [95, 179, 61], 'bicycle': [234, 203, 92],
+    'bicycle_rack': [3, 98, 243], 'bus': [14, 149, 245], 'car': [6, 106, 244],
+    'construction': [99, 187, 71], 'debris': [212, 153, 199], 'emergency': [188, 174, 65],
+    'motorcycle': [153, 20, 44], 'pedestrian': [203, 152, 102], 'pushable_pullable': [214, 240, 39],
+    'trafficcone': [121, 24, 34], 'trailer': [114, 210, 65], 'truck': [239, 39, 214],
+}
+
+
+def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Path,
+                    categories, save_vis: bool = False):
+    """
+    Run GroundingSAM detection+segmentation over every frame in a directory.
+
+    Args:
+        grounding_sam: Instance of GroundingSAM model.
+        frames_dir: Directory containing frame images (e.g. extracted from a video).
+        output_dir: Directory to write mask_results_preds.json (and vis/ if save_vis).
+        categories: List of open-vocabulary category names to detect.
+        save_vis: Whether to save annotated visualizations alongside predictions.
+    """
+    frame_paths = sorted(
+        p for p in frames_dir.iterdir()
+        if p.suffix.lower() in {'.jpg', '.jpeg', '.png'}
+    )
+    assert frame_paths, f"No frame images found in {frames_dir}"
+
+    output_preds = []
+
+    for frame_path in tqdm(frame_paths):
+        bboxes, scores, labels, masks = grounding_sam(str(frame_path), categories)
+
+        # If there are no visible objects in a frame, skip it
+        if len(bboxes) == 0:
+            continue
+
+        for (box, score, label, mask) in zip(bboxes, scores, labels, masks):
+            mask_rle = mask_utils.encode(np.array(mask[0].cpu(), order='F', dtype=np.uint8))
+            mask_rle['counts'] = mask_rle['counts'].decode('utf-8')
+            pred = {
+                "frame": frame_path.name,
+                "category": label,
+                "mask": mask_rle,
+                "score": float(score),
+            }
+            output_preds.append(pred)
+
+        if save_vis:
+            image = cv2.imread(str(frame_path))
+            output_img = plot_masks_and_boxes(
+                image,
+                preds={"boxes": bboxes, "masks": masks, "labels": labels},
+                color_palette=COLOR_PALETTE,
+            )
+            vis_path = output_dir / "vis" / frame_path.name
+            os.makedirs(vis_path.parent, exist_ok=True)
+            output_img.convert("RGB").save(str(vis_path))
+
+    json_save_path = output_dir / "mask_results_preds.json"
+    os.makedirs(json_save_path.parent, exist_ok=True)
+    with open(json_save_path, "w") as f:
+        json.dump(output_preds, f, indent=2)
+    print(f"Saved mask predictions to {json_save_path}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run GroundingSAM inference over a directory of video frames.")
+    parser.add_argument("--frames_dir", type=str, required=True,
+                        help="Directory containing frame images.")
+    parser.add_argument("--output_dir", type=str, required=True,
+                        help="Directory to write mask_results_preds.json (and vis/ frames if --save_vis).")
+    parser.add_argument("--categories", type=str, nargs="+", default=DEFAULT_CATEGORIES,
+                        help="Open-vocabulary category names to detect.")
+    parser.add_argument("--save_vis", action="store_true",
+                        help="Save annotated (boxes+masks) copies of each frame.")
+    args = parser.parse_args()
+
+    frames_dir = Path(args.frames_dir).resolve()
+    output_dir = Path(args.output_dir)
+    if not output_dir.is_absolute():
+        output_dir = ROOT / output_dir
+
+    grounding_sam = GroundingSAM()
+    predict_frames(grounding_sam, frames_dir, output_dir, args.categories, save_vis=args.save_vis)
+
+
+if __name__ == "__main__":
+    main()
