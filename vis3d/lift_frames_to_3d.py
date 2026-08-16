@@ -21,6 +21,11 @@ _camera_intrinsics), so raster_frames.py can render them back through the
 rig) puts the boxes nowhere near the masks they came from -- the error is
 worst for near objects, where a sub-metre camera translation is a large
 fraction of the object's depth.
+
+Traffic lights are lifted separately, into each frame's "traffic_lights" list
+rather than its "boxes": they are drawn as fixed-size upright cuboids
+colour-coded by their lit state, so what has to be recovered for them is a
+position and a state, not an oriented extent (see traffic_lights.py).
 """
 import argparse
 import json
@@ -30,6 +35,9 @@ import cv2
 import numpy as np
 from pycocotools import mask as mask_utils
 from tqdm import tqdm
+
+from lanes import lane_polylines
+from traffic_lights import TRAFFIC_LIGHT_DIMS, classify_state, is_traffic_light
 
 ROOT = Path(__file__).resolve().parents[0]
 
@@ -186,18 +194,133 @@ def _fit_box(points_ego: np.ndarray):
             heading]
 
 
-def lift_frames(masks_json, xyz_dir: Path) -> dict:
+def _frame_image(frames_dir: Path, frame: str, cache: dict, shape) -> np.ndarray:
+    """The original frame as BGR, resized to `shape` (the point map's
+    resolution, which is what the masks were resized to) so it can be indexed
+    with a mask.
+
+    Only needed for traffic lights, whose lit state has to be read off the
+    pixels; the cache holds a single frame because masks_json comes out of
+    infer_frames.py grouped by frame, so nothing older is ever asked for again.
+    """
+    if frames_dir is None:
+        raise ValueError(
+            "Traffic lights were detected, but --frames_dir was not given: their lit "
+            "state (red/yellow/green) can only be read off the original frames.")
+    if frame not in cache:
+        image = cv2.imread(str(frames_dir / frame))
+        if image is None:
+            raise FileNotFoundError(
+                f"{frames_dir / frame} not found; it is the frame a traffic-light "
+                "detection came from, so its state cannot be read.")
+        if image.shape[:2] != tuple(shape):
+            image = cv2.resize(image, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+        cache.clear()
+        cache[frame] = image
+    return cache[frame]
+
+
+def _traffic_light_position(mask_array: np.ndarray, points_cam: np.ndarray,
+                            intrinsics: np.ndarray) -> list:
+    """Returns the bottom-face centre (the position renderer.draw_cuboid_at
+    places a cuboid by) of the traffic light covered by `mask_array`, in ego
+    coordinates.
+
+    Only the *depth* is taken from the point cloud; the direction comes from
+    the mask centroid's viewing ray, so the cuboid is centred on the detection
+    in the image no matter how far off the monocular depth is. Doing it the
+    other way round -- taking the centroid of the lifted points directly --
+    would drag the cuboid off its own light whenever the mask's few dozen
+    pixels straddle a depth discontinuity (a light against the sky always
+    does), because the surviving points are then off-centre in the mask.
+    """
+    rows, cols = np.nonzero(mask_array)
+    pixel = np.array([cols.mean(), rows.mean(), 1.0])
+    # Ray through the centroid, normalised so its z is 1: scaling it by a
+    # depth therefore lands exactly at that depth.
+    ray_cam = np.linalg.inv(intrinsics) @ pixel
+    centre_cam = ray_cam * float(np.median(points_cam[2]))
+
+    centre_ego = _camera_to_ego(centre_cam.reshape(3, 1)).reshape(3)
+    centre_ego[2] -= TRAFFIC_LIGHT_DIMS[2] / 2.0  # centre -> bottom face
+    return centre_ego.tolist()
+
+
+def _point_map(xyz_dir: Path, frame: str, cache: dict):
+    """The frame's UniDepth point map, or None if it was never inferred.
+
+    Cached one frame deep: masks_json is grouped by frame, so without this the
+    same 25 MB array is re-read from NFS once per detection in the frame.
+    """
+    if frame not in cache:
+        xyz_path = xyz_dir / Path(frame).with_suffix(".xyz.npy").name
+        cache.clear()
+        cache[frame] = np.load(xyz_path) if xyz_path.exists() else None
+    return cache[frame]
+
+
+def _frame_entry(boxes_by_frame: dict, frame: str, xyz: np.ndarray, xyz_dir: Path,
+                 intrinsics_cache: dict) -> dict:
+    """The frame's entry in the output, created (with its camera) on first use."""
+    if frame not in intrinsics_cache:
+        xyz_path = xyz_dir / Path(frame).with_suffix(".xyz.npy").name
+        intrinsics_cache[frame] = _camera_intrinsics(
+            xyz, xyz_path.with_name(xyz_path.name.replace(".xyz.npy", ".K.npy")))
+    return boxes_by_frame.setdefault(frame, {
+        "boxes": [], "names": [], "scores": [], "traffic_lights": [], "lanes": [],
+        "camera": {
+            "intrinsics": intrinsics_cache[frame].tolist(),
+            "ego_to_camera": _ego_to_camera_transform().tolist(),
+            "image_hw": list(xyz.shape[1:]),
+        },
+    })
+
+
+def _lift_lanes(boxes_by_frame: dict, frames_dir: Path, lane_masks_dir: Path,
+                xyz_dir: Path, intrinsics_cache: dict, xyz_cache: dict) -> int:
+    """Adds each frame's lane polylines to its entry, creating entries for
+    frames that had no object detections at all (a lane-only frame still has a
+    map to draw)."""
+    frame_paths = sorted(p for p in frames_dir.iterdir()
+                         if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+    lifted = 0
+    for frame_path in tqdm(frame_paths, desc="lanes"):
+        mask_path = lane_masks_dir / f"{frame_path.stem}.png"
+        if not mask_path.exists():
+            continue
+        xyz = _point_map(xyz_dir, frame_path.name, xyz_cache)
+        if xyz is None:
+            continue
+
+        mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE) > 127
+        if mask.shape != xyz.shape[1:]:
+            mask = cv2.resize(mask.astype(np.uint8), (xyz.shape[2], xyz.shape[1]),
+                              interpolation=cv2.INTER_NEAREST).astype(bool)
+        if not mask.any():
+            continue
+
+        entry = _frame_entry(boxes_by_frame, frame_path.name, xyz, xyz_dir, intrinsics_cache)
+        polylines = lane_polylines(mask, xyz, np.asarray(entry["camera"]["intrinsics"]),
+                                   CAMERA_HEIGHT)
+        entry["lanes"] = [polyline.tolist() for polyline in polylines]
+        lifted += len(polylines)
+    return lifted
+
+
+def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
+                lane_masks_dir: Path = None) -> dict:
     boxes_by_frame = {}
     intrinsics_cache = {}
+    frame_cache = {}
+    xyz_cache = {}
     skipped = 0
 
     for mask_dict in tqdm(masks_json):
         frame = mask_dict["frame"]
-        xyz_path = xyz_dir / Path(frame).with_suffix(".xyz.npy").name
-        if not xyz_path.exists():
+        xyz = _point_map(xyz_dir, frame, xyz_cache)  # (3, H, W), camera frame
+        if xyz is None:
             skipped += 1
             continue
-        xyz = np.load(xyz_path)  # (3, H, W), camera frame
 
         mask_array = mask_utils.decode(mask_dict["mask"]).astype(bool)  # (H, W)
         if mask_array.shape != xyz.shape[1:]:
@@ -215,25 +338,30 @@ def lift_frames(masks_json, xyz_dir: Path) -> dict:
             skipped += 1
             continue
 
-        box = _fit_box(_camera_to_ego(points_cam))
+        entry = _frame_entry(boxes_by_frame, frame, xyz, xyz_dir, intrinsics_cache)
 
-        if frame not in intrinsics_cache:
-            intrinsics_cache[frame] = _camera_intrinsics(
-                xyz, xyz_path.with_name(xyz_path.name.replace(".xyz.npy", ".K.npy")))
-        entry = boxes_by_frame.setdefault(frame, {
-            "boxes": [], "names": [], "scores": [],
-            "camera": {
-                "intrinsics": intrinsics_cache[frame].tolist(),
-                "ego_to_camera": _ego_to_camera_transform().tolist(),
-                "image_hw": list(xyz.shape[1:]),
-            },
-        })
-        entry["boxes"].append(box)
-        entry["names"].append(mask_dict["category"])
-        entry["scores"].append(mask_dict["score"])
+        if is_traffic_light(mask_dict["category"]):
+            entry["traffic_lights"].append({
+                "position": _traffic_light_position(
+                    mask_array, points_cam, intrinsics_cache[frame]),
+                "state": classify_state(_frame_image(frames_dir, frame, frame_cache,
+                                                     mask_array.shape), mask_array),
+                "score": mask_dict["score"],
+            })
+        else:
+            entry["boxes"].append(_fit_box(_camera_to_ego(points_cam)))
+            entry["names"].append(mask_dict["category"])
+            entry["scores"].append(mask_dict["score"])
 
-    print(f"Lifted {sum(len(v['boxes']) for v in boxes_by_frame.values())} boxes "
-          f"across {len(boxes_by_frame)} frames ({skipped} masks skipped).")
+    lights = sum(len(v["traffic_lights"]) for v in boxes_by_frame.values())
+    print(f"Lifted {sum(len(v['boxes']) for v in boxes_by_frame.values())} boxes and "
+          f"{lights} traffic lights across {len(boxes_by_frame)} frames "
+          f"({skipped} masks skipped).")
+
+    if lane_masks_dir is not None:
+        lanes = _lift_lanes(boxes_by_frame, frames_dir, lane_masks_dir, xyz_dir,
+                            intrinsics_cache, xyz_cache)
+        print(f"Lifted {lanes} lane polylines across {len(boxes_by_frame)} frames.")
     return boxes_by_frame
 
 
@@ -243,17 +371,33 @@ def main():
     parser.add_argument("--output_dir", type=str, required=True,
                         help="Directory containing mask_results_preds.json and samples-pseudodepth/ "
                              "(from infer_frames.py and infer_unidepth_on_frames.py); boxes_3d.json is written here.")
+    parser.add_argument("--frames_dir", type=str, default=None,
+                        help="Directory of original frame images (infer_frames.py's --frames_dir). "
+                             "Required if the detections include traffic lights: their lit state is "
+                             "read off the frame pixels. Also required with --lane_masks.")
+    parser.add_argument("--lane_masks", action="store_true",
+                        help="Also lift detect_lanes.py's lane_masks/ (under --output_dir) into "
+                             "per-frame lane polylines.")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
     if not output_dir.is_absolute():
         output_dir = ROOT / output_dir
+    frames_dir = Path(args.frames_dir).resolve() if args.frames_dir else None
 
     with open(output_dir / "mask_results_preds.json") as f:
         masks_json = json.load(f)
     xyz_dir = output_dir / "samples-pseudodepth"
 
-    boxes_by_frame = lift_frames(masks_json, xyz_dir)
+    lane_masks_dir = None
+    if args.lane_masks:
+        if frames_dir is None:
+            parser.error("--lane_masks needs --frames_dir (the frame list drives the lane pass).")
+        lane_masks_dir = output_dir / "lane_masks"
+        if not lane_masks_dir.is_dir():
+            parser.error(f"{lane_masks_dir} does not exist; run detect_lanes.py first.")
+
+    boxes_by_frame = lift_frames(masks_json, xyz_dir, frames_dir, lane_masks_dir)
 
     save_path = output_dir / "boxes_3d.json"
     with open(save_path, "w") as f:

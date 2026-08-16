@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+from collections import defaultdict
 from pathlib import Path
 
 import cv2
@@ -12,11 +13,14 @@ from grounding_sam import GroundingSAM, plot_masks_and_boxes
 
 ROOT = Path(__file__).resolve().parents[0]
 
-# Same category vocabulary used for nuScenes (infer_nuscenes.py) - fits driving footage generally.
+# Same category vocabulary used for nuScenes (infer_nuscenes.py) - fits driving
+# footage generally - plus 'traffic light', which nuScenes' object vocabulary
+# has no equivalent of (it annotates traffic lights on the map, not as objects)
+# but the rasterized view draws (see vis3d/traffic_lights.py).
 DEFAULT_CATEGORIES = [
     'pedestrian', 'animal', 'car', 'motorcycle', 'bicycle', 'bus', 'truck',
     'construction', 'emergency', 'trailer', 'barrier', 'trafficcone',
-    'pushable_pullable', 'debris', 'bicycle_rack',
+    'pushable_pullable', 'debris', 'bicycle_rack', 'traffic light',
 ]
 
 COLOR_PALETTE = {
@@ -25,6 +29,7 @@ COLOR_PALETTE = {
     'construction': [99, 187, 71], 'debris': [212, 153, 199], 'emergency': [188, 174, 65],
     'motorcycle': [153, 20, 44], 'pedestrian': [203, 152, 102], 'pushable_pullable': [214, 240, 39],
     'trafficcone': [121, 24, 34], 'trailer': [114, 210, 65], 'truck': [239, 39, 214],
+    'traffic light': [255, 255, 255],
 }
 
 
@@ -71,7 +76,12 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
             output_img = plot_masks_and_boxes(
                 image,
                 preds={"boxes": bboxes, "masks": masks, "labels": labels},
-                color_palette=COLOR_PALETTE,
+                # defaultdict: GroundingDINO labels a box with the phrase it
+                # matched, which for a multi-word category can come back
+                # partial ('traffic' for 'traffic light'). Only the debug
+                # visualization's colour is at stake, so fall back to white
+                # rather than failing the whole (GPU-expensive) pass on it.
+                color_palette=defaultdict(lambda: [255, 255, 255], COLOR_PALETTE),
             )
             vis_path = output_dir / "vis" / frame_path.name
             os.makedirs(vis_path.parent, exist_ok=True)

@@ -141,6 +141,35 @@ COLOR_TABLE = {
     'bicycle': np.array([255, 255, 0], np.uint8),  # 黑
 }
 
+# Traffic lights are drawn as upright cuboids of fixed size (they are too
+# small and too self-similar to fit an extent to), so the only thing that
+# distinguishes one from another on the canvas is the colour of its state.
+TRAFFIC_LIGHT_DIMS = (0.5, 0.5, 1.0)   # (L, W, H) in metres
+TRAFFIC_LIGHT_BASE_HEIGHT = 5.0        # bottom face above the ground, in metres
+
+
+def traffic_light_color(state):
+    """COLOR_TABLE entry for a traffic-light state, as an RGB list.
+
+    Accepts either a state name ('red'/'yellow'/'green'/'unknown'), as the
+    video pipeline reads off the frame pixels, or nuPlan's is_red bool, which
+    only distinguishes red from not-red. Anything unrecognised draws white
+    rather than guessing a colour the state doesn't support.
+    """
+    if isinstance(state, (bool, np.bool_)):
+        state = 'red' if state else 'green'
+    return COLOR_TABLE.get(f'traffic_light_{state}',
+                           COLOR_TABLE['traffic_light_unknown']).tolist()
+
+
+def draw_traffic_light(canvas, position, T_w2c, K, state,
+                       dims=TRAFFIC_LIGHT_DIMS):
+    """Fills a fixed-size upright cuboid at `position` (its bottom-face centre,
+    in the same frame T_w2c maps from) in the colour of its state."""
+    draw_cuboid_at(canvas, position, dims, T_w2c, K,
+                   color_rgb=traffic_light_color(state), thickness=-1)
+
+
 def save_as_video(img_list, save_path):
     # 确定视频的保存路径和帧率
     fps = 10  # 可以根据需要调整帧率
@@ -719,19 +748,10 @@ class ScenarioRenderer:
             for feat in scenario['traffic_lights']:
                 is_red = feat[1]
                 xy     = feat[2]     # [x, y]，注意还缺 z
-                z_base = 5         # 假设把信号灯底座离地 0.5m
-                pos_world = [xy[0], xy[1], z_base]
+                # 地图只给出信号灯所属车道的位置，没有高度，所以底座高度取固定值
+                pos_world = [xy[0], xy[1], TRAFFIC_LIGHT_BASE_HEIGHT]
 
-                # 设定长方体尺寸：宽 W=0.2m、长 L=0.2m、高 H=1.0m（可根据需要调整）
-                dims = (0.5, 0.5, 1.0)
-
-                # 颜色：红灯=红色，绿灯=绿色
-                if is_red:
-                    col = COLOR_TABLE['traffic_light_red'].tolist()
-                else:
-                    col = COLOR_TABLE['traffic_light_green'].tolist()
-
-                draw_cuboid_at(canvas, pos_world, dims, T_w2c, K, color_rgb=col, thickness=-1)
+                draw_traffic_light(canvas, pos_world, T_w2c, K, is_red)
 
             for feat in scenario['map_features'].values():
                 ftype = feat['type']

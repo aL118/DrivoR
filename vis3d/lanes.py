@@ -1,0 +1,314 @@
+"""
+Turns detect_lanes.py's per-frame lane masks into 3D polylines for the
+rasterized view.
+
+The lifting deliberately does not use the per-pixel depth of the lane markings
+themselves, the way lift_frames_to_3d.py lifts object masks. Measured on this
+footage, UniDepth's road surface is not planar: lane pixels come back at
+z = +0.47 m on average within 10 m of the camera and z = -0.3 m or so beyond
+it, so a per-pixel lift produces lines that float off the road near the camera
+and sink through it further out -- an obvious artefact in a 3D view, and a
+wrong one in the exported geometry. Lane markings are painted *on* the road,
+so the road surface is the right constraint: this fits one ground plane to the
+lane points and intersects each polyline vertex's viewing ray with it.
+
+Note the overlay is exact regardless of which plane is fitted: every point on
+a viewing ray projects back to the pixel the ray came from, so the drawn line
+always lands on the painted marking. The plane only decides where along the
+ray the point sits, which affects the exported 3D coordinates and the
+renderer's depth shading -- not the alignment.
+
+Expect the fitted plane to be noticeably tilted rather than z = 0. The ego
+frame here (lift_frames_to_3d._camera_to_ego) is a pure axis remap of the
+camera frame, so it inherits the camera's mounting pitch: a dashcam angled
+down puts the road plane at a tilt in these coordinates, on top of any real
+road slope. That is the same frame the boxes are lifted into, which is what
+matters -- lanes and boxes stay mutually consistent -- but it does mean the
+exported lane z is not a height above the road.
+"""
+import cv2
+import numpy as np
+
+# Dashed markings arrive as a string of separate blobs. Closing with a tall,
+# narrow kernel bridges the gaps along the direction a lane runs in the image
+# (roughly vertical for a forward-facing camera) without merging neighbouring
+# lanes, which are separated horizontally.
+DASH_BRIDGE_KERNEL = (5, 41)  # (width, height) in pixels at 1080p
+
+# Components smaller than this are noise -- kerb glare, wet patches, the odd
+# stripe of a crosswalk clipped by the mask.
+MIN_COMPONENT_PIXELS = 200
+# ... and a component must span at least this many image rows to be a lane
+# rather than a horizontal marking (stop bar, crosswalk stripe).
+MIN_COMPONENT_ROWS = 40
+
+# A lane divider runs *along* the road; a stop bar, a crosswalk stripe or the
+# kerb of a side road runs across it. Tested on the lifted polyline rather than
+# on the mask, because the image tells you nothing here: a nearby edge line is
+# almost horizontal in the image purely because it is close, and rejecting on
+# image aspect throws it away along with the stop bars.
+MIN_ALONG_ROAD_RATIO = 0.7
+
+# Half-width of the moving average applied to the centreline's column values.
+# The mask edge is ragged at the pixel level and a marking's own width varies
+# (dash ends, glare), which shows up as visible kinks once the polyline is
+# drawn; lanes are smooth over any real curvature at this sampling rate.
+SMOOTHING_HALF_WIDTH = 2
+
+# The polyline takes one vertex per this many image rows. Lanes are smooth, so
+# this is about keeping the exported geometry small rather than about fidelity.
+ROW_STEP = 8
+
+# Plane fit. Inlier band is generous because it only has to separate the road
+# surface from gross outliers (a lane pixel that landed on a car bumper).
+RANSAC_ITERATIONS = 200
+RANSAC_INLIER_BAND = 0.15  # metres
+MIN_PLANE_POINTS = 50
+
+# Beyond this the ray is so close to parallel with the road that a metre of
+# plane error becomes tens of metres of range error, and the marking is a
+# couple of pixels wide anyway.
+MAX_RANGE = 60.0
+
+# --- Extrapolation ---------------------------------------------------------
+# A camera only sees paint where nothing is parked on top of it, so a detected
+# marking stops at the first vehicle ahead. The road does not, and neither does
+# the map-derived raster this is meant to match, so each lane is continued as a
+# straight line to NEAR_RANGE..EXTEND_RANGE. Only the direction is extrapolated;
+# the observed vertices are kept as measured.
+EXTEND_RANGE = 60.0            # forward distance to continue lanes out to
+NEAR_RANGE = 2.0               # ... and back towards the ego to
+RESAMPLE_STEP = 1.0            # spacing of the extrapolated vertices, metres
+
+# Fragments of one lane, split by whatever occluded it, are rejoined when their
+# lateral offsets agree to within this. Too loose and neighbouring lanes merge
+# into one; a lane is ~3.5 m from its neighbour, so this has plenty of margin.
+MERGE_LATERAL_TOLERANCE = 0.7
+
+# Direction is fitted to the whole fragment, except for fragments long enough
+# that their far end is a better guide than a chord across the whole arc. Half
+# of a short fragment is mostly noise: measured on this footage, fitting the
+# far half of a ~10 m fragment steepened the extrapolated slope by 50% (-0.13
+# to -0.20), moving the line 3 m sideways at 60 m for no gain in fidelity.
+LONG_FRAGMENT_SPAN = 20.0
+DIRECTION_FIT_FRACTION = 0.5
+MIN_DIRECTION_POINTS = 3
+
+# A fragment shorter than this says almost nothing about direction -- extending
+# it to 60 m would be inventing geometry, so it is left as measured. The edge
+# line in the bottom corner of a frame is the usual case: seen almost side-on
+# over 2 m, it fits slopes around 0.7, which would fling the extension 40 m
+# sideways.
+MIN_SPAN_TO_EXTEND = 3.0
+
+# ... and even a long fragment is not extended along an implausible heading;
+# 0.35 is a ~19 degree divergence from the ego's own direction, well beyond
+# any lane the ego is driving along and into "this fit is wrong" territory.
+MAX_EXTEND_SLOPE = 0.35
+
+
+def _fit_ground_plane(points_ego: np.ndarray):
+    """Fits z = a*x + b*y + c to (3, N) ego points by RANSAC, refined by least
+    squares on the inliers. Returns (a, b, c), or None if there is not enough
+    to fit -- the caller then falls back to the nominal z = 0 ground."""
+    if points_ego.shape[1] < MIN_PLANE_POINTS:
+        return None
+
+    design = np.stack([points_ego[0], points_ego[1], np.ones(points_ego.shape[1])], axis=1)
+    heights = points_ego[2]
+
+    rng = np.random.default_rng(0)  # fixed seed: same frames must lift identically
+    best_inliers = None
+    for _ in range(RANSAC_ITERATIONS):
+        sample = rng.choice(design.shape[0], size=3, replace=False)
+        try:
+            model = np.linalg.solve(design[sample], heights[sample])
+        except np.linalg.LinAlgError:
+            continue  # the three points were collinear in the ground plane
+        inliers = np.abs(design @ model - heights) <= RANSAC_INLIER_BAND
+        if best_inliers is None or inliers.sum() > best_inliers.sum():
+            best_inliers = inliers
+
+    if best_inliers is None or best_inliers.sum() < MIN_PLANE_POINTS:
+        return None
+    return np.linalg.lstsq(design[best_inliers], heights[best_inliers], rcond=None)[0]
+
+
+def _component_polyline(component: np.ndarray) -> np.ndarray:
+    """Centreline of one connected component, as (N, 2) pixel coordinates
+    ordered far-to-near (top of the image down).
+
+    Taken as the mean column per row: a lane marking is much taller than it is
+    wide in the image, so its per-row mean is its centreline. Skeletonisation
+    would be the general answer but needs ximgproc, and buys nothing for a
+    shape this simple.
+    """
+    rows = np.nonzero(component.any(axis=1))[0]
+    rows = rows[::ROW_STEP]
+    if len(rows) < 2:
+        return np.empty((0, 2))
+    columns = np.array([component[row].nonzero()[0].mean() for row in rows])
+
+    window = 2 * SMOOTHING_HALF_WIDTH + 1
+    if len(columns) >= window:
+        # 'edge' padding rather than zero padding, so the ends of the line stay
+        # where they are instead of being pulled towards the image border.
+        padded = np.pad(columns, SMOOTHING_HALF_WIDTH, mode="edge")
+        columns = np.convolve(padded, np.ones(window) / window, mode="valid")
+    return np.stack([columns, rows.astype(np.float64)], axis=1)
+
+
+def _rays_to_ego(pixels: np.ndarray, intrinsics: np.ndarray, camera_height: float):
+    """Viewing rays through `pixels` ((N, 2) as x, y), as (origin, directions)
+    in ego coordinates: origin (3,), directions (N, 3).
+
+    The rotation is the direction-only part of lift_frames_to_3d._camera_to_ego
+    (camera x-right/y-down/z-forward -> ego x-forward/y-left/z-up); the camera
+    height becomes the ray origin instead of a translation on every point.
+    """
+    homogeneous = np.concatenate([pixels, np.ones((len(pixels), 1))], axis=1)
+    directions_cam = homogeneous @ np.linalg.inv(intrinsics).T
+    directions_ego = np.stack([directions_cam[:, 2], -directions_cam[:, 0], -directions_cam[:, 1]], axis=1)
+    return np.array([0.0, 0.0, camera_height]), directions_ego
+
+
+def _intersect_ground(origin, directions, plane) -> np.ndarray:
+    """Intersects each ray with z = a*x + b*y + c, returning (N, 3) ego points
+    with the misses dropped: rays pointing at or above the horizon never meet
+    the road, and those past MAX_RANGE are not worth keeping."""
+    a, b, c = plane
+    # Substituting origin + t*direction into z - (a*x + b*y + c) = 0.
+    numerator = a * origin[0] + b * origin[1] + c - origin[2]
+    denominator = directions[:, 2] - a * directions[:, 0] - b * directions[:, 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = numerator / denominator
+    points = origin + t[:, None] * directions
+    valid = np.isfinite(t) & (t > 0) & (np.hypot(points[:, 0], points[:, 1]) <= MAX_RANGE)
+    return points[valid]
+
+
+def _lateral_fit(points: np.ndarray, at_far_end: bool):
+    """Fits y = m*x + b to one end of a lane, returning (m, b).
+
+    Only the end being extended is fitted, so a curving lane is continued
+    along its local tangent rather than along the chord of its whole arc.
+    """
+    ordered = points[np.argsort(points[:, 0])]
+    if np.ptp(ordered[:, 0]) >= LONG_FRAGMENT_SPAN:
+        take = max(MIN_DIRECTION_POINTS, int(round(DIRECTION_FIT_FRACTION * len(ordered))))
+        ordered = ordered[-take:] if at_far_end else ordered[:take]
+    if len(ordered) < 2 or np.ptp(ordered[:, 0]) < 1e-6:
+        return None
+    return np.polyfit(ordered[:, 0], ordered[:, 1], 1)
+
+
+def _merge_fragments(polylines: list) -> list:
+    """Joins polylines that are pieces of the same marking.
+
+    Two fragments belong together when the far end of one, extended, passes
+    through the other at the other's own forward distances -- which is exactly
+    the situation a vehicle parked over the paint creates.
+    """
+    remaining = sorted(polylines, key=lambda p: -np.ptp(p[:, 0]))  # longest first: best direction
+    merged = []
+    while remaining:
+        lane = remaining.pop(0)
+        absorbed = True
+        while absorbed:  # a fragment joined on may reach fragments the original could not
+            absorbed = False
+            fit = _lateral_fit(lane, at_far_end=True)
+            if fit is None:
+                break
+            # Rebuilt rather than removed from: `remaining` holds arrays, and
+            # list.remove would compare them elementwise.
+            unmatched = []
+            for candidate in remaining:
+                predicted = np.polyval(fit, candidate[:, 0])
+                if np.median(np.abs(predicted - candidate[:, 1])) <= MERGE_LATERAL_TOLERANCE:
+                    lane = np.concatenate([lane, candidate])
+                    absorbed = True
+                else:
+                    unmatched.append(candidate)
+            remaining = unmatched
+            if absorbed:
+                lane = lane[np.argsort(lane[:, 0])]
+        merged.append(lane)
+    return merged
+
+
+def _extend(points: np.ndarray, plane) -> np.ndarray:
+    """Continues a lane straight out to EXTEND_RANGE and back to NEAR_RANGE.
+
+    The measured vertices are kept untouched in the middle; only the added
+    stretches are model-generated. Heights come from the ground plane, so the
+    extension stays on the same surface the lane was lifted onto.
+    """
+    if np.ptp(points[:, 0]) < MIN_SPAN_TO_EXTEND:
+        return points
+
+    a, b, c = plane
+    ordered = points[np.argsort(points[:, 0])]
+    pieces = []
+    for at_far_end in (False, True):
+        fit = _lateral_fit(ordered, at_far_end)
+        if fit is None or abs(fit[0]) > MAX_EXTEND_SLOPE:
+            continue
+        if at_far_end:
+            start, stop = ordered[-1, 0] + RESAMPLE_STEP, EXTEND_RANGE
+        else:
+            start, stop = NEAR_RANGE, ordered[0, 0] - RESAMPLE_STEP
+        if stop < start:
+            continue
+        x = np.arange(start, stop + RESAMPLE_STEP / 2, RESAMPLE_STEP)
+        y = np.polyval(fit, x)
+        pieces.append((np.stack([x, y, a * x + b * y + c], axis=1), at_far_end))
+
+    near = [p for p, far in pieces if not far]
+    far = [p for p, far in pieces if far]
+    return np.concatenate(near + [ordered] + far)
+
+
+def lane_polylines(mask: np.ndarray, points_cam: np.ndarray, intrinsics: np.ndarray,
+                   camera_height: float) -> list:
+    """Lifts one frame's lane mask into 3D polylines.
+
+    :param mask: boolean lane mask, (H, W), at the point map's resolution
+    :param points_cam: UniDepth point map, (3, H, W), camera frame
+    :param intrinsics: 3x3 pinhole intrinsics the point map is expressed in
+    :param camera_height: ego-frame height of the camera (lift_frames_to_3d.CAMERA_HEIGHT)
+    :return: list of (N, 3) ego-frame polylines, ordered far-to-near
+    """
+    bridged = cv2.morphologyEx(
+        mask.astype(np.uint8), cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_RECT, DASH_BRIDGE_KERNEL))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(bridged, connectivity=8)
+
+    # One plane for the whole frame, fitted to every lane pixel with a valid
+    # depth -- far more points than any single marking has, and they all lie on
+    # the same road surface.
+    depth_valid = mask & (points_cam[2] > 1e-3)
+    x_cam, y_cam, z_cam = points_cam[:, depth_valid]
+    plane = _fit_ground_plane(np.stack([z_cam, -x_cam, camera_height - y_cam]))
+    if plane is None:
+        plane = (0.0, 0.0, 0.0)  # nominal flat ground at the camera's own height
+
+    polylines = []
+    for label in range(1, count):
+        if stats[label, cv2.CC_STAT_AREA] < MIN_COMPONENT_PIXELS or \
+                stats[label, cv2.CC_STAT_HEIGHT] < MIN_COMPONENT_ROWS:
+            continue
+        pixels = _component_polyline(labels == label)
+        if len(pixels) < 2:
+            continue
+        origin, directions = _rays_to_ego(pixels, intrinsics, camera_height)
+        points = _intersect_ground(origin, directions, plane)
+        if len(points) < 2:
+            continue
+        along, across = np.ptp(points[:, 0]), np.ptp(points[:, 1])
+        if along < MIN_ALONG_ROAD_RATIO * across:
+            continue
+        polylines.append(points)
+
+    # Rejoin before extending: two fragments of one marking give a far better
+    # direction together than either does alone.
+    return [_extend(lane, plane) for lane in _merge_fragments(polylines)]

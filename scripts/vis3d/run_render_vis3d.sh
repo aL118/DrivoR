@@ -14,102 +14,105 @@
 #SBATCH --account=gamma
 #SBATCH --partition=gamma
 
+############################### CONFIG ###############################
+VIDEO="redlight"                 # clip under data/YTB/
+RUN="3"      # output subdir ("" = clip dir itself)
+
+# Stages to run. 1 = GPU needed, so sbatch this rather than running it here.
+RUN_STAGE1_MASKS=0               # objects (GroundingDINO+SAM)
+RUN_STAGE1B_LANES=1              # lane dividers (YOLOPv2)
+RUN_STAGE2_DEPTH=0               # point maps (UniDepth)
+
+# Where each skipped stage borrows its output from: a run subdir, or "" for
+# the clip dir. They need not be the same place.
+REUSE_MASKS_FROM="1"
+REUSE_LANES_FROM=""              # "" + stage off = render without lanes
+REUSE_DEPTH_FROM="1"
+
+LANE_THRESHOLD=0.5               # lane-line probability cut
+OVERLAY_ALPHA=0.6                # raster opacity over the frame
+
+# Stage 1 masks cache their vocabulary: masks from before 'traffic light'
+# joined infer_frames.py contain none, so reusing them renders none.
+# Stage 1b needs weights/yolopv2.pt:
+#   curl -L -o weights/yolopv2.pt \
+#     https://github.com/CAIC-AD/YOLOPv2/releases/download/V0.0.1/yolopv2.pt
+######################################################################
+
+set -euo pipefail
 eval "$(conda shell.bash hook)"
 
 BASE=/fs/nexus-projects/sim2real/aliu/DrivoR
 PROJECT_ROOT=$BASE/vis3d
 cd $PROJECT_ROOT
 
-################# VIDEO #################
-VIDEO="beepbeep"
-# Subdirectory under data/YTB/$VIDEO to write this run's outputs into, so a
-# rerun doesn't clobber the previous one. Empty writes straight into
-# data/YTB/$VIDEO (the original behaviour).
-RUN="v2"
-
-# Which stages to run. Stages 1 and 2 are the expensive GPU ones and their
-# output depends only on the frames, so a rerun that only changes stage-3 code
-# should set them to 0 and point at an existing run's outputs (see REUSE_FROM).
-# Setting either to 1 requires a GPU node -- sbatch this script, don't run it
-# on the login node.
-RUN_STAGE1_MASKS=0
-RUN_STAGE2_DEPTH=0
-
-# When a stage is skipped, symlink its outputs in from this run directory
-# (relative to data/YTB/$VIDEO, or empty for that directory itself).
-# WARNING: those symlinks point at the *other* run's files, and writes follow
-# symlinks -- so never enable a stage while its output is symlinked in, or it
-# will overwrite the run you were reusing.
-REUSE_FROM=""
-#########################################
-# Frames are this pipeline's *input* (extracted once by process_ytb.sh), so
-# they stay shared across runs rather than being duplicated per RUN.
-FRAMES_DIR=$BASE/data/YTB/$VIDEO/frames
 VIDEO_DIR=$BASE/data/YTB/$VIDEO
+FRAMES_DIR=$VIDEO_DIR/frames     # shared input, not per-run
 OUTPUT_DIR=$VIDEO_DIR${RUN:+/$RUN}
-REUSE_DIR=$VIDEO_DIR${REUSE_FROM:+/$REUSE_FROM}
 mkdir -p "$OUTPUT_DIR"
 
-# Fail loudly rather than letting a later stage run on a half-written or
-# missing input from an earlier one.
-set -euo pipefail
-
-link_reused () {  # $1: filename to borrow from REUSE_DIR
-    if [ "$OUTPUT_DIR" = "$REUSE_DIR" ]; then return; fi
-    if [ ! -e "$REUSE_DIR/$1" ]; then
-        echo "Cannot reuse $1: $REUSE_DIR/$1 does not exist." >&2
+# $1: run subdir to borrow from, $2: filename.
+# Writes follow symlinks -- never enable a stage whose output is linked in.
+link_reused () {
+    local reuse_dir="$VIDEO_DIR${1:+/$1}"
+    if [ "$OUTPUT_DIR" = "$reuse_dir" ]; then return; fi
+    if [ ! -e "$reuse_dir/$2" ]; then
+        if [ -L "$reuse_dir/$2" ]; then   # dangling link: -e is false for it too
+            echo "Cannot reuse $2: $reuse_dir/$2 -> $(readlink "$reuse_dir/$2") is missing." >&2
+        else
+            echo "Cannot reuse $2: $reuse_dir/$2 does not exist." >&2
+        fi
         exit 1
     fi
-    ln -sfn "$(realpath --relative-to="$OUTPUT_DIR" "$REUSE_DIR/$1")" "$OUTPUT_DIR/$1"
+    ln -sfn "$(realpath --relative-to="$OUTPUT_DIR" "$reuse_dir/$2")" "$OUTPUT_DIR/$2"
 }
 
-# --- Stage 1: GroundingDINO + SAM mask inference ---
-# zs3d env: torch==1.12.1, pinned for GroundingDINO's CUDA 11.3 custom op.
+# --- Stage 1: object masks ---
+# zs3d env: torch==1.12.1, pinned for GroundingDINO's custom CUDA op.
 conda activate zs3d
 
 if [ "$RUN_STAGE1_MASKS" = 1 ]; then
-    # Note: using 11.8 (not 11.3, which matches torch's cu113 build) because
-    # torch 1.12.1's cpp_extension.py hardcodes a g++ <=10.0.0 requirement for
-    # CUDA 11.3, but this node only has g++ 11.5.0 installed. CUDA versions past
-    # 11.4 aren't in that hardcoded table, so the g++ version check is skipped
-    # (just a warning) instead of hard-failing. Major version (11) still matches
-    # torch.version.cuda, so the separate CUDA-version-mismatch check also just warns.
+    # cuda 11.8, not the 11.3 matching torch's build: torch 1.12's
+    # cpp_extension hard-fails g++ >10 on 11.3, and this node has 11.5.
     module load cuda/11.8.0
     export BUILD_WITH_CUDA=True
 
-    # Build GroundingDINO's custom deformable-attention CUDA op (groundingdino._C).
-    # Needs to run on a GPU node: setup.py requires torch.cuda.is_available() to
-    # pick the CUDA build path. Without this, ms_deform_attn.py fails at inference
-    # time with `NameError: name '_C' is not defined`. Safe to re-run; setuptools
-    # skips already-built object files.
+    # Builds groundingdino._C; needs a GPU node. Safe to re-run.
     (cd Grounded-Segment-Anything/GroundingDINO && python setup.py build_ext --inplace)
 
     python infer_frames.py --frames_dir $FRAMES_DIR --output_dir $OUTPUT_DIR --save_vis
 else
-    link_reused mask_results_preds.json
+    link_reused "$REUSE_MASKS_FROM" mask_results_preds.json
 fi
 
-# --- Stage 2: pseudo-depth inference ---
-# Dedicated unidepth env, separate from zs3d: UniDepth needs torch>=2.2,
-# incompatible with zs3d's torch==1.12.1. No custom CUDA extension build is
-# needed here, just prebuilt cu121 wheels.
+# --- Stage 1b: lane dividers ---
+# unidepth env: TorchScript checkpoint, won't load under torch 1.12.
+if [ "$RUN_STAGE1B_LANES" = 1 ]; then
+    conda activate unidepth
+    python detect_lanes.py --frames_dir $FRAMES_DIR --output_dir $OUTPUT_DIR \
+        --threshold $LANE_THRESHOLD
+elif [ -n "$REUSE_LANES_FROM" ]; then
+    link_reused "$REUSE_LANES_FROM" lane_masks
+fi
+# Lanes are optional: lift them only if masks actually landed.
+if [ -e "$OUTPUT_DIR/lane_masks" ]; then LANE_FLAG="--lane_masks"; else LANE_FLAG=""; fi
+
+# --- Stage 2: point maps ---
+# unidepth env: needs torch>=2.2, incompatible with zs3d.
 if [ "$RUN_STAGE2_DEPTH" = 1 ]; then
     conda activate unidepth
     python infer_unidepth_on_frames.py --frames_dir $FRAMES_DIR --output_dir $OUTPUT_DIR
 else
-    link_reused samples-pseudodepth
+    link_reused "$REUSE_DEPTH_FROM" samples-pseudodepth
 fi
 
-# --- Stage 3: lift to 3D boxes + rasterize overlays ---
-# lift_frames_to_3d.py and visualization/raster_frames.py (renderer.py) are
-# pure numpy/opencv -- no torch/CUDA -- so this runs CPU-only, back in zs3d
-# env. Fast enough (~2 min for 163 frames) to run outside sbatch if the
-# earlier stages are already cached.
+# --- Stage 3: lift + rasterize (CPU) ---
 conda activate zs3d
 
-python lift_frames_to_3d.py --output_dir $OUTPUT_DIR
+# --frames_dir: traffic-light states are read off the frame pixels, and it
+# drives the lane pass's frame list.
+python lift_frames_to_3d.py --output_dir $OUTPUT_DIR --frames_dir $FRAMES_DIR $LANE_FLAG
 
-# raster_frames.py imports renderer.py as a local module (no package install),
-# so it must run from visualization/. --frames_dir additionally writes
-# vis3d_overlay/ (rasterized boxes alpha-blended onto the original frames).
-(cd visualization && python raster_frames.py --output_dir $OUTPUT_DIR --frames_dir $FRAMES_DIR)
+# raster_frames.py imports renderer.py locally, so run it from visualization/.
+(cd visualization && python raster_frames.py --output_dir $OUTPUT_DIR \
+    --frames_dir $FRAMES_DIR --overlay_alpha $OVERLAY_ALPHA)

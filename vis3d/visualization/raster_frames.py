@@ -18,8 +18,12 @@ a large fraction of the depth; the closest car in a frame typically ended up
 dragged off the bottom edge entirely. So the camera comes from boxes_3d.json's
 per-frame "camera" entry instead, and the canvas is the frame's own size.
 Ego is still assumed stationary at the origin facing forward every frame (no
-IMU/steering data to do better), and map features / traffic lights have no
-source here at all.
+IMU/steering data to do better). The map features that do have a source here
+are detected per frame rather than queried: traffic lights come from the object
+detector (carrying a measured position and a state read off the frame's own
+pixels, where the navsim path places them at a fixed height over their lane
+connector), and lane markings from detect_lanes.py, lifted onto a fitted ground
+plane by lanes.py. Crosswalks, walkways and road boundaries still have none.
 """
 import argparse
 import json
@@ -28,27 +32,40 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from renderer import draw_cuboids_with_occlusion, save_as_video
+from renderer import (COLOR_TABLE, draw_cuboids_with_occlusion, draw_polyline_depth,
+                      draw_traffic_light, save_as_video)
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def render_frame(boxes, camera) -> np.ndarray:
-    """Rasterizes `boxes` (ego frame) onto a black canvas through `camera`,
-    boxes_3d.json's per-frame camera entry.
+def render_frame(boxes, camera, traffic_lights=(), lanes=()) -> np.ndarray:
+    """Rasterizes `boxes`, `traffic_lights` and `lanes` (all ego frame) onto a
+    black canvas through `camera`, boxes_3d.json's per-frame camera entry.
 
     Returns RGB: draw_cuboids_with_occlusion's base_face_colors are RGB triples
     (they are the #F72585..#3A0CA3 palette, whatever its "BGR 格式" comment
     says) handed straight to cv2.fillConvexPoly, so the canvas comes back with
-    channels in RGB order and callers must swap before cv2.imwrite.
+    channels in RGB order and callers must swap before cv2.imwrite. The
+    traffic-light colours are COLOR_TABLE's, which are RGB as well.
     """
     height, width = camera["image_hw"]
     canvas = np.zeros((height, width, 3), dtype=np.uint8)
+    ego_to_camera = np.asarray(camera["ego_to_camera"], dtype=np.float64)
+    intrinsics = np.asarray(camera["intrinsics"], dtype=np.float64)
+
+    # Lights, then map, then boxes -- the same order ScenarioRenderer.observe
+    # draws them in, so a vehicle occludes the lane markings and lights behind it.
+    for light in traffic_lights:
+        draw_traffic_light(canvas, light["position"], ego_to_camera, intrinsics,
+                           light["state"])
+    for lane in lanes:
+        draw_polyline_depth(canvas, np.asarray(lane, dtype=np.float32), ego_to_camera,
+                            intrinsics, COLOR_TABLE["lanelines"], radius=2)
     draw_cuboids_with_occlusion(
         canvas,
         np.array(boxes, dtype=np.float32).reshape(-1, 7),
-        np.asarray(camera["ego_to_camera"], dtype=np.float64),
-        np.asarray(camera["intrinsics"], dtype=np.float64),
+        ego_to_camera,
+        intrinsics,
     )
     return canvas
 
@@ -106,14 +123,18 @@ def main():
     frame_images = []
     for frame in sorted(boxes_by_frame):
         entry = boxes_by_frame[frame]
-        if not entry["boxes"]:
+        # .get(): boxes_3d.json files written before traffic lights and lanes
+        # were lifted carry boxes only, and still render fine.
+        traffic_lights = entry.get("traffic_lights", [])
+        lanes = entry.get("lanes", [])
+        if not entry["boxes"] and not traffic_lights and not lanes:
             continue
         if "camera" not in entry:
             raise KeyError(
                 f"{output_dir / 'boxes_3d.json'} has no per-frame 'camera' entry. Re-run "
                 "lift_frames_to_3d.py: without it there is no way to render these boxes "
                 "through the camera they were fit in (see this module's docstring).")
-        canvas = render_frame(entry["boxes"], entry["camera"])
+        canvas = render_frame(entry["boxes"], entry["camera"], traffic_lights, lanes)
         canvas_bgr = canvas[:, :, ::-1]
         cv2.imwrite(str(vis_dir / frame), canvas_bgr)
         if args.save_video:
