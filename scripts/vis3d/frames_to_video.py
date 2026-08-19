@@ -6,9 +6,9 @@ import subprocess
 
 import cv2
 
-frame_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/data/YTB/redlight/2/vis3d_overlay"
-output_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/scripts/vis3d"
-output_name = "redlight_2"
+frame_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/data/YTB/changelane/2/vis3d_overlay"
+output_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/scripts/vis3d/videos"
+output_name = "changelane_2"
 fps = 30.0
 pattern = None  # e.g. "*.jpg"; None = auto-detect *.jpg/*.jpeg/*.png
 

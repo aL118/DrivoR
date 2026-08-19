@@ -32,7 +32,7 @@ def split_video_by_hz_precise(video_path, save_dir, target_hz):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Extract frames from a video at a fixed rate.")
-    parser.add_argument("--video", dest="video_path", default='/fs/nexus-projects/sim2real/aliu/OpenVO/data/YTB/nightcrash/YTB.mp4',
+    parser.add_argument("--video", dest="video_path", required=True,
                          help="Path to the source video file.")
     parser.add_argument("--save-dir", dest="save_dir", default=None,
                          help="Directory to save extracted frames (default: <video_dir>/frames).")

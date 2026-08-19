@@ -18,6 +18,15 @@ always lands on the painted marking. The plane only decides where along the
 ray the point sits, which affects the exported 3D coordinates and the
 renderer's depth shading -- not the alignment.
 
+That invariance is also why a bad plane is easy to miss, and why both guards
+here act on the extension rather than on the drawn overlay. A plane is only
+used if it actually explains the lane points (MIN_PLANE_INLIER_FRACTION),
+falling back to flat ground when the frame's depth is too degenerate to define
+a surface; and each extended stretch stops where it leaves the frame
+(EXTEND_FRAME_MARGIN). Without them, a frame whose depth had collapsed fitted
+planes tilted up to 41 degrees and offset by 26 m, and the extension followed
+one 6 m under the road and 15000 px off the side of the image.
+
 Expect the fitted plane to be noticeably tilted rather than z = 0. The ego
 frame here (lift_frames_to_3d._camera_to_ego) is a pure axis remap of the
 camera frame, so it inherits the camera's mounting pitch: a dashcam angled
@@ -65,6 +74,22 @@ RANSAC_ITERATIONS = 200
 RANSAC_INLIER_BAND = 0.15  # metres
 MIN_PLANE_POINTS = 50
 
+# Fraction of the lane points the fitted plane must actually explain before it
+# is trusted. Lane markings are painted on one surface, so when the depth
+# behind them is sound a single plane accounts for essentially all of them:
+# measured 1.00 on beepbeep, with a median residual of 2-19 mm. A frame whose
+# depth has collapsed has no surface to find, and the fit degenerates without
+# failing -- on changelane it returned planes tilted up to 41 degrees, offset
+# by as much as 26 m, explaining only 24-56% of the points.
+#
+# Those planes are invisible in the overlay (a ray-plane intersection
+# reprojects to its own pixel whatever the plane is, see the module docstring)
+# but they are what _extend follows, and following one put the near end of a
+# lane 6 m under the road, drawn diving through the ego's own bonnet. Falling
+# back to nominal flat ground is both safer and honest: it says the frame gave
+# no usable surface rather than inventing a steeply banked one.
+MIN_PLANE_INLIER_FRACTION = 0.8
+
 # Beyond this the ray is so close to parallel with the road that a metre of
 # plane error becomes tens of metres of range error, and the marking is a
 # couple of pixels wide anyway.
@@ -106,6 +131,26 @@ MIN_SPAN_TO_EXTEND = 3.0
 # any lane the ego is driving along and into "this fit is wrong" territory.
 MAX_EXTEND_SLOPE = 0.35
 
+# How far outside the frame an extended vertex may still be trusted, as a
+# multiple of the image size.
+#
+# The extension is the only geometry here with no ray behind it. A measured
+# vertex is a ray-plane intersection, so it reprojects onto the pixel it came
+# from whatever the plane is (see the module docstring) -- which means a badly
+# fitted plane is invisible until _extend follows it somewhere the camera never
+# looked. Measured on this footage: a frame whose plane came back as
+# z = 0.170x - 6.485 (the road 6.5 m below the camera at the ego origin, tilted
+# up 9.7 degrees) put the near end of a lane 7.6 m below a camera 2 m away, and
+# the vertex landed 15709 px off the left edge -- drawn as a streak from there
+# to the on-screen measured end.
+#
+# The bound has to be looser than the frame itself, because a lane really does
+# leave it at close range: the ego's own markings pass out of the bottom edge.
+# One full frame of overshoot separates the two cases cleanly -- clips whose
+# depth supports a sane plane (beepbeep, redlight) produce no extended vertex
+# beyond it at all, while the degenerate frames overshoot it by ten times.
+EXTEND_FRAME_MARGIN = 1.0
+
 
 def _fit_ground_plane(points_ego: np.ndarray):
     """Fits z = a*x + b*y + c to (3, N) ego points by RANSAC, refined by least
@@ -131,7 +176,15 @@ def _fit_ground_plane(points_ego: np.ndarray):
 
     if best_inliers is None or best_inliers.sum() < MIN_PLANE_POINTS:
         return None
-    return np.linalg.lstsq(design[best_inliers], heights[best_inliers], rcond=None)[0]
+    model = np.linalg.lstsq(design[best_inliers], heights[best_inliers], rcond=None)[0]
+
+    # Scored on every point rather than on RANSAC's own inliers, which would
+    # just restate the sample the model was chosen from. A plane that leaves
+    # most of the road unexplained is not a road (MIN_PLANE_INLIER_FRACTION).
+    explained = np.abs(design @ model - heights) <= RANSAC_INLIER_BAND
+    if explained.mean() < MIN_PLANE_INLIER_FRACTION:
+        return None
+    return model
 
 
 def _component_polyline(component: np.ndarray) -> np.ndarray:
@@ -187,6 +240,44 @@ def _intersect_ground(origin, directions, plane) -> np.ndarray:
     return points[valid]
 
 
+def _project_ego(points: np.ndarray, intrinsics: np.ndarray, camera_height: float) -> np.ndarray:
+    """(N, 2) pixel coordinates of ego-frame `points` ((N, 3)).
+
+    The inverse of the mapping _rays_to_ego builds its rays with: ego
+    (x-forward, y-left, z-up) with the camera at `camera_height` back to camera
+    (x-right, y-down, z-forward).
+    """
+    camera = np.stack([-points[:, 1], camera_height - points[:, 2], points[:, 0]], axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return (camera @ intrinsics.T)[:, :2] / camera[:, 2:3]
+
+
+def _keep_inside_frame(points: np.ndarray, intrinsics: np.ndarray, camera_height: float,
+                       image_shape) -> np.ndarray:
+    """Trims `points` -- ordered outward from the measured end -- at the first
+    vertex that leaves the frame by more than EXTEND_FRAME_MARGIN.
+
+    Truncated rather than filtered: the extension walks away from the measured
+    data one step at a time, so once it has left the frame nothing further out
+    is any more trustworthy, and keeping a later vertex that happens to land
+    back inside would draw a segment across the whole image to reach it.
+    """
+    if len(points) == 0:
+        return points
+    height, width = image_shape
+    pixels = _project_ego(points, intrinsics, camera_height)
+    inside = (
+        np.isfinite(pixels).all(axis=1)
+        & (points[:, 0] > 0)  # behind the camera has no projection to bound
+        & (pixels[:, 0] >= -EXTEND_FRAME_MARGIN * width)
+        & (pixels[:, 0] <= (1.0 + EXTEND_FRAME_MARGIN) * width)
+        & (pixels[:, 1] >= -EXTEND_FRAME_MARGIN * height)
+        & (pixels[:, 1] <= (1.0 + EXTEND_FRAME_MARGIN) * height)
+    )
+    outside = np.nonzero(~inside)[0]
+    return points if len(outside) == 0 else points[:outside[0]]
+
+
 def _lateral_fit(points: np.ndarray, at_far_end: bool):
     """Fits y = m*x + b to one end of a lane, returning (m, b).
 
@@ -236,12 +327,15 @@ def _merge_fragments(polylines: list) -> list:
     return merged
 
 
-def _extend(points: np.ndarray, plane) -> np.ndarray:
+def _extend(points: np.ndarray, plane, intrinsics: np.ndarray, camera_height: float,
+            image_shape) -> np.ndarray:
     """Continues a lane straight out to EXTEND_RANGE and back to NEAR_RANGE.
 
     The measured vertices are kept untouched in the middle; only the added
     stretches are model-generated. Heights come from the ground plane, so the
-    extension stays on the same surface the lane was lifted onto.
+    extension stays on the same surface the lane was lifted onto -- and each
+    stretch stops where it leaves the frame, so a badly fitted plane truncates
+    the extension instead of flinging it across the image (EXTEND_FRAME_MARGIN).
     """
     if np.ptp(points[:, 0]) < MIN_SPAN_TO_EXTEND:
         return points
@@ -261,7 +355,18 @@ def _extend(points: np.ndarray, plane) -> np.ndarray:
             continue
         x = np.arange(start, stop + RESAMPLE_STEP / 2, RESAMPLE_STEP)
         y = np.polyval(fit, x)
-        pieces.append((np.stack([x, y, a * x + b * y + c], axis=1), at_far_end))
+        piece = np.stack([x, y, a * x + b * y + c], axis=1)
+        # Both stretches are built in increasing x, but the near one grows
+        # *away* from the measured vertices as x decreases; reverse it so
+        # truncation always keeps the end that adjoins them.
+        if not at_far_end:
+            piece = piece[::-1]
+        piece = _keep_inside_frame(piece, intrinsics, camera_height, image_shape)
+        if not at_far_end:
+            piece = piece[::-1]
+        if len(piece) == 0:
+            continue
+        pieces.append((piece, at_far_end))
 
     near = [p for p, far in pieces if not far]
     far = [p for p, far in pieces if far]
@@ -311,4 +416,5 @@ def lane_polylines(mask: np.ndarray, points_cam: np.ndarray, intrinsics: np.ndar
 
     # Rejoin before extending: two fragments of one marking give a far better
     # direction together than either does alone.
-    return [_extend(lane, plane) for lane in _merge_fragments(polylines)]
+    return [_extend(lane, plane, intrinsics, camera_height, mask.shape[:2])
+            for lane in _merge_fragments(polylines)]

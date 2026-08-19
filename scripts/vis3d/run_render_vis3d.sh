@@ -15,19 +15,19 @@
 #SBATCH --partition=gamma
 
 ############################### CONFIG ###############################
-VIDEO="redlight"                 # clip under data/YTB/
-RUN="3"      # output subdir ("" = clip dir itself)
+VIDEO="changelane"                 # clip under data/YTB/
+RUN="2"      # output subdir ("" = clip dir itself)
 
 # Stages to run. 1 = GPU needed, so sbatch this rather than running it here.
-RUN_STAGE1_MASKS=0               # objects (GroundingDINO+SAM)
+RUN_STAGE1_MASKS=1               # objects (GroundingDINO+SAM)
 RUN_STAGE1B_LANES=1              # lane dividers (YOLOPv2)
-RUN_STAGE2_DEPTH=0               # point maps (UniDepth)
+RUN_STAGE2_DEPTH=1               # point maps (UniDepth)
 
 # Where each skipped stage borrows its output from: a run subdir, or "" for
 # the clip dir. They need not be the same place.
-REUSE_MASKS_FROM="1"
+REUSE_MASKS_FROM=""
 REUSE_LANES_FROM=""              # "" + stage off = render without lanes
-REUSE_DEPTH_FROM="1"
+REUSE_DEPTH_FROM=""
 
 LANE_THRESHOLD=0.5               # lane-line probability cut
 OVERLAY_ALPHA=0.6                # raster opacity over the frame
@@ -68,10 +68,12 @@ link_reused () {
 }
 
 # --- Stage 1: object masks ---
-# zs3d env: torch==1.12.1, pinned for GroundingDINO's custom CUDA op.
-conda activate zs3d
-
 if [ "$RUN_STAGE1_MASKS" = 1 ]; then
+    # The one stage still on the legacy zs3d env: torch==1.12.1, pinned for
+    # GroundingDINO's custom CUDA op, whose extension is built for py3.8 only
+    # (_C.cpython-38-x86_64-linux-gnu.so). Everything else has moved to vis3d.
+    conda activate zs3d
+
     # cuda 11.8, not the 11.3 matching torch's build: torch 1.12's
     # cpp_extension hard-fails g++ >10 on 11.3, and this node has 11.5.
     module load cuda/11.8.0
@@ -98,7 +100,8 @@ fi
 if [ -e "$OUTPUT_DIR/lane_masks" ]; then LANE_FLAG="--lane_masks"; else LANE_FLAG=""; fi
 
 # --- Stage 2: point maps ---
-# unidepth env: needs torch>=2.2, incompatible with zs3d.
+# unidepth env: needs torch>=2.2, incompatible with both vis3d (no torch) and
+# the torch 1.12 pin that stage 1 still requires.
 if [ "$RUN_STAGE2_DEPTH" = 1 ]; then
     conda activate unidepth
     python infer_unidepth_on_frames.py --frames_dir $FRAMES_DIR --output_dir $OUTPUT_DIR
@@ -107,7 +110,8 @@ else
 fi
 
 # --- Stage 3: lift + rasterize (CPU) ---
-conda activate zs3d
+# vis3d env: cv2/numpy/tqdm/pycocotools only, no torch.
+conda activate vis3d
 
 # --frames_dir: traffic-light states are read off the frame pixels, and it
 # drives the lane pass's frame list.
