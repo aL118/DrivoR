@@ -74,6 +74,158 @@ MASK_EROSION_FRAC = 0.06
 # that survive the depth band without needing a second clustering pass.
 EXTENT_PERCENTILE = 2.0
 
+# Rough real-world (width, height) in metres per class, used *only* to sanity
+# check the geometry at the end of a run -- never to constrain a fit.
+#
+# A mask's pixel bbox, its median depth and the intrinsics over-determine an
+# object's physical size, so comparing that implied size against a prior is the
+# one check that can catch a wrong camera model. Nothing else can: the focal
+# length is never used in isolation, so an incorrect one stays self-consistent
+# all the way through (_intrinsics_from_point_map even recovers it *from* the
+# point map, so it agrees with the depth by construction, and raster_frames.py
+# renders back through the same K). The only visible symptom is that every
+# object comes out uniformly too small, which reads as a fitting problem rather
+# than a calibration one. Observed on wide-angle dashcam footage: UniDepth
+# predicted a 50 deg FOV for a ~113 deg lens, and every box came out ~3x too
+# small in cross-section while its depth stayed plausible.
+CLASS_SIZE_PRIOR = {           # metres, (width, height)
+    "car": (1.8, 1.5),
+    "truck": (2.5, 3.2),
+    "bus": (2.6, 3.2),
+    "van": (2.0, 2.2),
+    "person": (0.6, 1.7),
+    "pedestrian": (0.6, 1.7),
+    "bicycle": (0.6, 1.1),
+    "motorcycle": (0.8, 1.4),
+}
+
+# Implied/prior size ratios outside this band trip the run-end warning. Wide,
+# because the priors are class averages and a mask's bbox includes whatever
+# pose the object is in -- this is meant to catch a 3x scale error, not a 20% one.
+SIZE_RATIO_BOUNDS = (0.7, 1.4)
+
+# A heading counts as "collapsed" when it lands this close to the object's own
+# bearing from the camera. Depth noise smears a mask's points along the viewing
+# ray; once that smear exceeds the object's own size, _fit_box's minAreaRect
+# elects the ray as the long axis and the heading degenerates to the line of
+# sight -- the box becomes a rod pointed at the camera, which reprojects far
+# too small and slides off its object as the fit wobbles. Headings drawn
+# uniformly would land inside this band about 11% of the time.
+HEADING_COLLAPSE_DEG = 10.0
+
+# Below this many detections a class's ratios are too noisy to report on.
+MIN_SANITY_SAMPLES = 20
+
+# Anchor every fitted box to its own 2D detection: the rendered cuboid is
+# required to cover that detection's mask bounding box and is never allowed to
+# shrink inside it. Set False to keep the raw point-cloud fit.
+#
+# The point-cloud fit alone has no such invariant, and breaks it in two
+# independent ways -- a wrong focal length shrinks every back-projected
+# cross-section uniformly, and _reject_depth_outliers' relative band slices a
+# horizontal stripe out of any object whose own depth extent exceeds the band
+# (close, large objects especially: depth rises with image row because an
+# object's far end projects toward the vanishing point, so a cut in depth is a
+# cut in height). Neither is recoverable from the point cloud, because both
+# leave it self-consistent. The mask, by contrast, is a direct measurement of
+# where the object is on screen, so anchoring to it fixes the placement and the
+# apparent size regardless of what the depth did.
+ANCHOR_BOXES_TO_MASK = True
+
+# Depth percentile taken as the object's visible near surface, which is what
+# its mask actually corresponds to. Not the median: for a close object the
+# median sits partway through its depth extent, so a box anchored there juts
+# out in front of the object it is meant to bound.
+NEAR_SURFACE_PERCENTILE = 20.0
+
+# Fallback length in metres along the heading, per class. The fitted length is
+# unusable whenever the heading has collapsed onto the line of sight, because
+# it is then the depth smear rather than the object -- see HEADING_COLLAPSE_DEG.
+CLASS_LENGTH_PRIOR = {
+    "car": 4.5, "truck": 7.0, "bus": 11.0, "van": 5.2,
+    "person": 0.6, "pedestrian": 0.6, "bicycle": 1.7, "motorcycle": 2.0,
+}
+
+# Verify-and-fit passes after the box is constructed. The construction makes the
+# box's *front face* project onto the mask bbox, but the silhouette is the whole
+# cuboid, so an oblique box over-covers by the flare of its side faces. These
+# passes converge the silhouette onto the bbox instead, then a final pass
+# guarantees containment.
+COVER_ITERATIONS = 6
+
+# Fraction of over-coverage left in place, so rounding in the projection cannot
+# push the silhouette back inside the mask bbox.
+COVER_MARGIN = 1.02
+
+# Floor on the length pulled in to remove over-coverage, as a fraction of the
+# class prior. Length is the knob for over-coverage because it is the uncertain
+# quantity -- it runs along a heading that has usually collapsed onto the line
+# of sight, whereas the cross-section is back-projected straight from the mask
+# and is therefore the one measurement worth keeping. The floor stops a box
+# from being flattened into a plate to satisfy the fit.
+LENGTH_FLOOR_FRAC = 0.35
+
+# Re-estimate each box's heading from the shape of its own mask, instead of
+# keeping _fit_box's (which collapses onto the line of sight for most boxes --
+# see HEADING_COLLAPSE_DEG -- so every car renders face-on however it is really
+# parked). A cuboid seen off-axis projects to a hexagon whose shape is a strong
+# function of yaw, so scoring that silhouette against the mask recovers the yaw.
+#
+# Crucially this works even though the metric scale is wrong: the search fits a
+# free uniform scale per candidate, so only the silhouette's *shape* is compared,
+# and shape is scale-invariant. Orientation is recoverable from a wrong-focal-
+# length point map; absolute size is not.
+HEADING_FROM_MASK = True
+
+# Candidate yaws, spread over pi (a box is symmetric under a half turn, and the
+# heading is only defined up to +-pi anyway).
+HEADING_SEARCH_STEPS = 36
+
+# Weight of the prior that a vehicle is parallel to the ego's own heading, i.e.
+# yaw ~ 0 in the ego frame -- not yaw ~ bearing, because everything on a straight
+# road is parallel to the road including us, whatever direction it lies in.
+#
+# Needed because the silhouette likelihood is weak on its own: with candidates
+# properly aligned the IoU spread across a full half-turn of yaw is only about
+# 0.10, comparable to the noise from mask roughness, so the raw argmax lands on
+# arbitrary angles (a van driving straight away scored best at -45 deg). The
+# prior costs a candidate up to this fraction of its IoU at a right angle and
+# nothing at all when parallel, so a genuinely oblique vehicle still wins if the
+# silhouette prefers it by more than a few percent -- but a flat curve resolves
+# to "parallel to the road" instead of to noise.
+#
+# Headings are therefore prior-dominated and should not be read as measurements.
+HEADING_PRIOR_WEIGHT = 0.15
+
+# Side of the square grid the mask and the candidate silhouette are rasterised
+# onto to score their overlap. 64 is well below any mask's own resolution but
+# far finer than the 5 deg yaw quantisation, so it is not the limiting factor.
+SILHOUETTE_GRID = 64
+
+# The relaxed wrapping constraint: the silhouette must still cover at least this
+# fraction of the mask's pixels, but is no longer required to contain the mask's
+# bounding box. Containment is too strong once orientation is in play -- the
+# bounding box of a hexagonal silhouette is much larger than the hexagon, so
+# demanding it forces the box back to face-on and oversized (the same reason a
+# ball's bounding box is a square while a cube's silhouette is a hexagon).
+MIN_MASK_COVERAGE = 0.90
+
+# Multiplier per shrink step, applied while MIN_MASK_COVERAGE still holds.
+SHRINK_STEP = 0.94
+
+# A mask bbox edge this close to the frame border is treated as truncation --
+# the frame cut the object off there -- rather than as its real extent.
+#
+# Truncated masks otherwise wreck the fit in two ways at once. Their aspect
+# ratio is not the object's (a truck clipped to a sliver at the left edge
+# measured 218x747, aspect 0.29), so sizing the box to span both dimensions
+# inflates the unclipped one several fold; and their centre is not the object's
+# centre, so centring on it slides the box inboard across whatever is parked
+# behind. Both are fixed by fitting and aligning only against edges the frame
+# did not cut, and letting the box run off-screen on the side that was cut --
+# which is where the object actually continues.
+TRUNCATION_MARGIN_PX = 2
+
 
 def _camera_to_ego(points_cam: np.ndarray) -> np.ndarray:
     """points_cam: (3, N) camera convention (x-right, y-down, z-forward).
@@ -192,6 +344,383 @@ def _fit_box(points_ego: np.ndarray):
     return [float(center_xy[0]), float(center_xy[1]), float((z_low + z_high) / 2.0),
             float(high[0] - low[0]), float(high[1] - low[1]), float(z_high - z_low),
             heading]
+
+
+def _box_corners_ego(box) -> np.ndarray:
+    """(8, 3) ego-frame corners of a [x, y, z, l, w, h, heading] box."""
+    x, y, z, length, width, height, yaw = box
+    signs = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)],
+                     dtype=np.float64)
+    local = signs * np.array([length, width, height]) / 2.0
+    cos_h, sin_h = np.cos(yaw), np.sin(yaw)
+    rotation = np.array([[cos_h, -sin_h, 0.0], [sin_h, cos_h, 0.0], [0.0, 0.0, 1.0]])
+    return (rotation @ local.T).T + np.array([x, y, z])
+
+
+def _projected_bbox(box, intrinsics: np.ndarray):
+    """Pixel bbox (u0, v0, u1, v1) of a box's projected silhouette, or None if
+    any corner is at or behind the camera (the projection is then unbounded)."""
+    corners_ego = _box_corners_ego(box)
+    transform = _ego_to_camera_transform()          # ego -> camera
+    corners_cam = transform[:3, :3] @ corners_ego.T + transform[:3, 3:4]
+    if np.any(corners_cam[2] <= 1e-3):
+        return None
+    uv = (intrinsics @ corners_cam)[:2] / corners_cam[2]
+    return (uv[0].min(), uv[1].min(), uv[0].max(), uv[1].max())
+
+
+def _silhouette_grid(box, intrinsics: np.ndarray, roi, grid: int):
+    """Rasterises a box's projected silhouette onto a `grid` x `grid` bitmap
+    covering `roi` (u0, v0, u1, v1) in pixels. None if the box straddles the
+    camera plane, where the projection is unbounded."""
+    corners_ego = _box_corners_ego(box)
+    transform = _ego_to_camera_transform()
+    corners_cam = transform[:3, :3] @ corners_ego.T + transform[:3, 3:4]
+    if np.any(corners_cam[2] <= 1e-3):
+        return None
+    uv = ((intrinsics @ corners_cam)[:2] / corners_cam[2]).T
+    scale = np.array([grid / max(roi[2] - roi[0], 1e-6), grid / max(roi[3] - roi[1], 1e-6)])
+    local = (uv - np.array([roi[0], roi[1]])) * scale
+    canvas = np.zeros((grid, grid), np.uint8)
+    hull = cv2.convexHull(np.clip(local, -1e4, 1e4).astype(np.float32))
+    cv2.fillConvexPoly(canvas, hull.astype(np.int32), 1)
+    return canvas.astype(bool)
+
+
+def _face_away_from_camera(heading: float, front_ego: np.ndarray) -> float:
+    """The representative of `heading` (defined only up to +-pi) that points away
+    from the camera.
+
+    Both representatives describe the same box, so this is purely about which way
+    the vehicle is taken to face. Pointing away is the safer default: the wrong
+    one puts the box's far end nearer than the mask it is anchored to, which
+    projects larger and flares into a wedge across the frame.
+    """
+    view = front_ego[:2] / max(np.linalg.norm(front_ego[:2]), 1e-9)
+    if np.cos(heading) * view[0] + np.sin(heading) * view[1] < 0.0:
+        return float(np.arctan2(-np.sin(heading), -np.cos(heading)))
+    return float(heading)
+
+
+def _free_edges(target, shape):
+    """(horizontal, vertical) -- whether each of the mask bbox's extents is a
+    real measurement of the object rather than a cut made by the frame border."""
+    height, width = shape
+    return (target[0] > TRUNCATION_MARGIN_PX and target[2] < width - 1 - TRUNCATION_MARGIN_PX,
+            target[1] > TRUNCATION_MARGIN_PX and target[3] < height - 1 - TRUNCATION_MARGIN_PX)
+
+
+def _alignment_shift(target, projected, free, shape):
+    """Pixel shift bringing a projected silhouette onto the mask.
+
+    On an axis the frame did not cut, the two are centred on each other. On a
+    truncated axis they are aligned by the surviving edge instead, so the box
+    keeps running off-screen on the side where the object does.
+    """
+    height, width = shape
+    shift = []
+    for axis, (low, high, limit) in enumerate(((target[0], target[2], width),
+                                               (target[1], target[3], height))):
+        low_cut = low <= TRUNCATION_MARGIN_PX
+        high_cut = high >= limit - 1 - TRUNCATION_MARGIN_PX
+        if free[axis] or (low_cut and high_cut):
+            shift.append((low + high - projected[axis] - projected[axis + 2]) / 2.0)
+        elif low_cut:                       # cut on the near side: align the far edges
+            shift.append(high - projected[axis + 2])
+        else:
+            shift.append(low - projected[axis])
+    return shift
+
+
+def _align_to_mask(box, target, free, shape, depth: float, intrinsics: np.ndarray,
+                   passes: int = 4) -> list:
+    """Translates `box` sideways/vertically until its silhouette sits on the mask.
+
+    Iterated rather than applied once: the pixel shift is converted to a metric
+    translation at the box's near-surface depth, but the corner that sets the
+    silhouette's edge generally sits further back, so it moves by less than the
+    shift asked for. Each pass shrinks the residual (observed: one pass left a
+    truncated truck's right edge 253 px inboard of its mask).
+    """
+    box = list(box)
+    for _ in range(passes):
+        projected = _projected_bbox(box, intrinsics)
+        if projected is None:
+            return box
+        shift = _alignment_shift(target, projected, free, shape)
+        if abs(shift[0]) < 0.5 and abs(shift[1]) < 0.5:
+            break
+        box[1] -= shift[0] * depth / intrinsics[0, 0]
+        box[2] -= shift[1] * depth / intrinsics[1, 1]
+    return box
+
+
+def _scaled_to_mask(box, target, intrinsics: np.ndarray, free=(True, True),
+                    passes: int = 3) -> list:
+    """Uniformly scales `box`'s extent so its silhouette spans `target`'s bbox.
+
+    Uniform, so the class prior's proportions -- and therefore the silhouette's
+    shape at a given yaw, which is what the heading search compares -- survive
+    the scaling. Iterated because a box's depth extent scales with it, which
+    makes the projection mildly non-linear in the scale factor.
+
+    Only extents the frame did not cut are used to set the scale: a truncated
+    one is a measurement of the frame border, not of the object, and spanning it
+    inflates the box (see TRUNCATION_MARGIN_PX). If both are cut there is
+    nothing better to go on, so both are used.
+    """
+    box = list(box)
+    for _ in range(passes):
+        projected = _projected_bbox(box, intrinsics)
+        if projected is None:
+            return box
+        ratios = [(target[2] - target[0]) / max(projected[2] - projected[0], 1e-6),
+                  (target[3] - target[1]) / max(projected[3] - projected[1], 1e-6)]
+        usable = [r for r, keep in zip(ratios, free) if keep] or ratios
+        scale = max(usable)
+        box[3] *= scale
+        box[4] *= scale
+        box[5] *= scale
+    return box
+
+
+def _fit_heading_to_mask(mask_array: np.ndarray, front_ego: np.ndarray, target,
+                         intrinsics: np.ndarray, dims, free, depth: float) -> float:
+    """Yaw whose projected silhouette best matches `mask_array`, by IoU.
+
+    `dims` are the class prior's (length, width, height) -- used for their
+    proportions only, since _scaled_to_mask refits the absolute size for every
+    candidate. Ties (a symmetric silhouette, e.g. a car seen exactly head-on)
+    resolve to whichever candidate came first, which is harmless: the two yaws
+    that tie describe the same box.
+    """
+    patch = mask_array[int(target[1]):int(target[3]) + 1, int(target[0]):int(target[2]) + 1]
+    if patch.size == 0:
+        return 0.0
+    reference = cv2.resize(patch.astype(np.uint8), (SILHOUETTE_GRID, SILHOUETTE_GRID),
+                           interpolation=cv2.INTER_AREA).astype(bool)
+    if not reference.any():
+        return 0.0
+
+    best_yaw, best_score = 0.0, -1.0
+    for step in range(HEADING_SEARCH_STEPS):
+        yaw = np.pi * step / HEADING_SEARCH_STEPS - np.pi / 2.0
+        centre = front_ego + np.array([np.cos(yaw), np.sin(yaw), 0.0]) * dims[0] / 2.0
+        candidate = _scaled_to_mask(
+            [centre[0], centre[1], front_ego[2], dims[0], dims[1], dims[2], yaw],
+            target, intrinsics, free)
+        # Align before scoring, or the comparison is about position rather than
+        # shape: rotating the box swings its centre by up to length/2 sideways
+        # (~255 px at 18 m), which walks the silhouette clean off the mask and
+        # scores 0 for every yaw except the few that happen to land on it.
+        candidate = _align_to_mask(candidate, target, free, mask_array.shape,
+                                   depth, intrinsics)
+        silhouette = _silhouette_grid(candidate, intrinsics, target, SILHOUETTE_GRID)
+        if silhouette is None:
+            continue
+        union = np.count_nonzero(silhouette | reference)
+        iou = np.count_nonzero(silhouette & reference) / union if union else 0.0
+        # cos(2*yaw), not cos(yaw): the heading is defined only up to +-pi, so the
+        # prior must treat yaw and yaw+pi as equally parallel.
+        score = iou * (1.0 - HEADING_PRIOR_WEIGHT * (1.0 - np.cos(2.0 * yaw)) / 2.0)
+        if score > best_score:
+            best_score, best_yaw = score, yaw
+    return best_yaw
+
+
+def _mask_coverage(box, reference: np.ndarray, roi, intrinsics: np.ndarray) -> float:
+    """Fraction of the mask's pixels that fall inside the box's silhouette."""
+    silhouette = _silhouette_grid(box, intrinsics, roi, SILHOUETTE_GRID)
+    if silhouette is None:
+        return 0.0
+    total = np.count_nonzero(reference)
+    return np.count_nonzero(silhouette & reference) / total if total else 0.0
+
+
+def _anchor_box_to_mask(box, mask_array: np.ndarray, points_cam: np.ndarray,
+                        intrinsics: np.ndarray, name: str) -> list:
+    """Rebuilds `box` around its own 2D detection.
+
+    Everything except the class proportions comes from the mask: the heading
+    from the shape of its silhouette (see HEADING_FROM_MASK), the position from
+    the ray through its centre at the object's near-surface depth, and the size
+    from fitting that silhouette to it. Nothing is taken from the point-cloud
+    fit, which gets all three wrong for reasons the point cloud itself cannot
+    reveal (see ANCHOR_BOXES_TO_MASK, HEADING_COLLAPSE_DEG).
+
+    The box is then shrunk as far as MIN_MASK_COVERAGE allows. Fitting to the
+    mask's *bounding box* would keep an oriented box permanently oversized,
+    since the bounding box of a hexagonal silhouette is much bigger than the
+    hexagon; measuring against the mask's own pixels instead lets an oriented
+    box sit snugly inside its detection.
+    """
+    rows, cols = np.nonzero(mask_array)
+    target = (float(cols.min()), float(rows.min()), float(cols.max()), float(rows.max()))
+    depth = float(np.percentile(points_cam[2], NEAR_SURFACE_PERCENTILE))
+    if not np.isfinite(depth) or depth <= 1e-3:
+        return box
+    free = _free_edges(target, mask_array.shape)
+
+    # Front-face centre: the ray through the mask bbox centre, at the near depth.
+    centre_pixel = np.array([(target[0] + target[2]) / 2.0,
+                             (target[1] + target[3]) / 2.0, 1.0])
+    front_cam = (np.linalg.inv(intrinsics) @ centre_pixel) * depth
+    front_ego = _camera_to_ego(front_cam.reshape(3, 1)).reshape(3)
+
+    # Proportions from the class prior; absolute size is refit below, so only
+    # the ratios between these three matter.
+    length = CLASS_LENGTH_PRIOR.get(name, max(float(box[3]), 1.0))
+    prior = CLASS_SIZE_PRIOR.get(name, (length / 2.5, length / 3.0))
+    dims = (length, prior[0], prior[1])
+
+    if HEADING_FROM_MASK:
+        heading = _fit_heading_to_mask(mask_array, front_ego, target, intrinsics,
+                                       dims, free, depth)
+        # The search spans a half turn, because a cuboid's silhouette is identical
+        # under yaw and yaw+pi -- so it cannot tell a vehicle's nose from its tail.
+        # Resolve it to the representative pointing away from the camera: on a
+        # dashcam most tracked vehicles are receding, and this at least makes the
+        # rendered heading arrow consistent rather than flipping frame to frame.
+        # Oncoming traffic is drawn reversed; only motion can settle that.
+        heading = _face_away_from_camera(heading, front_ego)
+    else:
+        # _fit_box reads the heading off the longer minAreaRect edge, so it is
+        # only defined up to +-pi. Pick the representative pointing away from the
+        # camera: with the other one the box extends from its front face
+        # *towards* the lens, putting its far end nearer than the mask it is
+        # anchored to, which projects larger and flares across the frame.
+        heading = _face_away_from_camera(float(box[6]), front_ego)
+
+    centre = front_ego + np.array([np.cos(heading), np.sin(heading), 0.0]) * dims[0] / 2.0
+    anchored = _scaled_to_mask(
+        [float(centre[0]), float(centre[1]), float(front_ego[2]),
+         float(dims[0]), float(dims[1]), float(dims[2]), float(heading)],
+        target, intrinsics, free)
+
+    # The construction centred the box on the mask bbox's centre ray, which is
+    # the wrong anchor for a truncated mask -- align it before anything else, so
+    # a box that never survives a shrink step is still placed correctly.
+    anchored = _align_to_mask(anchored, target, free, mask_array.shape, depth, intrinsics)
+
+    patch = mask_array[int(target[1]):int(target[3]) + 1, int(target[0]):int(target[2]) + 1]
+    if patch.size == 0:
+        return anchored
+    reference = cv2.resize(patch.astype(np.uint8), (SILHOUETTE_GRID, SILHOUETTE_GRID),
+                           interpolation=cv2.INTER_AREA).astype(bool)
+
+    # _scaled_to_mask sizes the box so its silhouette's bounding box contains the
+    # mask's; walk that back while the silhouette still covers the mask itself.
+    for _ in range(COVER_ITERATIONS):
+        trial = list(anchored)
+        trial[3] *= SHRINK_STEP
+        trial[4] *= SHRINK_STEP
+        trial[5] *= SHRINK_STEP
+        # Realign on the mask each step: shrinking about the box centre pulls the
+        # silhouette off the detection otherwise. The shift is measured in the
+        # image and converted to a camera-frame translation at the box's own
+        # depth, then into ego axes (_camera_to_ego maps a camera delta
+        # (dx, dy, 0) to an ego delta (0, -dx, -dy)).
+        trial = _align_to_mask(trial, target, free, mask_array.shape, depth, intrinsics)
+        if _mask_coverage(trial, reference, target, intrinsics) < MIN_MASK_COVERAGE:
+            break
+        anchored = trial
+    return anchored
+
+
+def _implied_extent(mask_array: np.ndarray, points_cam: np.ndarray,
+                    intrinsics: np.ndarray) -> tuple:
+    """(width, height) in metres that this mask's pixel bbox, its median depth
+    and `intrinsics` together imply for the object -- the quantity compared
+    against CLASS_SIZE_PRIOR.
+
+    Deliberately measured from the mask bbox rather than from the fitted box:
+    the fit is downstream of the depth band, the erosion and the percentile
+    trim, any of which could be blamed for a small box. The bbox is the raw
+    detection, so a disagreement here can only come from the depth or the
+    intrinsics.
+    """
+    rows, cols = np.nonzero(mask_array)
+    depth = float(np.median(points_cam[2]))
+    width_px = float(cols.max() - cols.min() + 1)
+    height_px = float(rows.max() - rows.min() + 1)
+    return (width_px * depth / intrinsics[0, 0],
+            height_px * depth / intrinsics[1, 1])
+
+
+def _heading_offset_deg(box: list) -> float:
+    """Angle between a box's heading and its own bearing from the camera, in
+    degrees, folded to [0, 90] -- the heading is only defined up to +-pi (it is
+    read off the longer minAreaRect edge), so 180 deg apart is the same axis."""
+    bearing = np.arctan2(box[1], box[0])
+    return float(abs((np.degrees(box[6] - bearing) + 90.0) % 180.0 - 90.0))
+
+
+def _report_sanity(records: list) -> None:
+    """Prints the size/heading sanity report for a completed run.
+
+    Aggregated over the whole run rather than warned per detection: a single
+    object can legitimately be off (odd pose, truncated mask, merged detection),
+    so only the median over many carries any signal about the camera model.
+    """
+    if not records:
+        return
+    names = np.array([r[0] for r in records])
+    ratios = np.array([r[1] for r in records])          # (N, 2) width, height
+    offsets = np.array([r[2] for r in records])
+    retention = np.array([r[3] for r in records])
+
+    print("\nGeometry sanity check -- implied object size (mask bbox + median depth "
+          "+ intrinsics) vs CLASS_SIZE_PRIOR:")
+    reported = np.zeros(len(records), dtype=bool)
+    for name in sorted(set(names)):
+        rows = ratios[names == name]
+        if len(rows) < MIN_SANITY_SAMPLES:
+            continue
+        reported |= names == name
+        width_ratio, height_ratio = np.median(rows, axis=0)
+        flag = "" if all(SIZE_RATIO_BOUNDS[0] <= r <= SIZE_RATIO_BOUNDS[1]
+                         for r in (width_ratio, height_ratio)) else "   <-- off"
+        print(f"  {name:12s} {len(rows):5d} dets   width {width_ratio:5.2f}x prior   "
+              f"height {height_ratio:5.2f}x prior{flag}")
+    if not reported.any():
+        print(f"  (no class reached {MIN_SANITY_SAMPLES} detections with a known prior)")
+        return
+
+    collapsed = float((offsets < HEADING_COLLAPSE_DEG).mean())
+    print(f"  heading collapse: {collapsed:.0%} of boxes point within "
+          f"{HEADING_COLLAPSE_DEG:.0f} deg of their own line of sight "
+          f"(~11% expected by chance; median offset {np.median(offsets):.1f} deg)")
+
+    # Retention separates the two ways a box ends up too short. A low *implied*
+    # size with retention near 1 means the camera model shrank everything before
+    # fitting; retention well below 1 means _reject_depth_outliers' band sliced a
+    # stripe out of the object, which the implied size cannot see because it is
+    # computed from the mask bbox rather than from the surviving points.
+    sliced = float((retention < 0.5).mean())
+    print(f"  height retention (raw fit / mask-implied): median "
+          f"{np.median(retention):.0%}; {sliced:.0%} of boxes kept under half "
+          f"(depth band slicing the object, not the camera model)")
+
+    # Pooled over detections, not over class medians: the ratios are already
+    # normalised by each class's own prior, and a class seen 30 times must not
+    # weigh the same as one seen 1300 times.
+    scale = float(np.median(ratios[reported]))
+    if not SIZE_RATIO_BOUNDS[0] <= scale <= SIZE_RATIO_BOUNDS[1]:
+        print(f"\nWARNING: lifted objects are consistently {1.0 / scale:.1f}x "
+              f"{'too small' if scale < 1 else 'too large'}. The usual cause is the "
+              "focal length: an fx that is Nx too large shrinks every "
+              "back-projected cross-section by N while leaving depth plausible, and "
+              "no other check in this pipeline can see it (see CLASS_SIZE_PRIOR). "
+              f"Point maps here imply a horizontal FOV that would need to be "
+              f"{'wider' if scale < 1 else 'narrower'} to match these detections; "
+              "pass the true intrinsics to infer_unidepth_on_frames.py rather than "
+              "letting UniDepth predict them, and undistort wide-angle footage first.")
+    if collapsed > 0.5:
+        print(f"\nWARNING: {collapsed:.0%} of headings have collapsed onto the line of "
+              "sight, so those boxes are rods pointed at the camera rather than fitted "
+              "vehicles (see HEADING_COLLAPSE_DEG). Their length is the depth smear, "
+              "not the object. This follows from the size error above whenever the "
+              "cross-section is shrunk below the depth noise.")
 
 
 def _frame_image(frames_dir: Path, frame: str, cache: dict, shape) -> np.ndarray:
@@ -314,6 +843,7 @@ def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
     frame_cache = {}
     xyz_cache = {}
     skipped = 0
+    sanity = []          # (class name, [width, height] ratio vs prior, heading offset)
 
     for mask_dict in tqdm(masks_json):
         frame = mask_dict["frame"]
@@ -349,7 +879,22 @@ def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
                 "score": mask_dict["score"],
             })
         else:
-            entry["boxes"].append(_fit_box(_camera_to_ego(points_cam)))
+            box = _fit_box(_camera_to_ego(points_cam))
+            prior = CLASS_SIZE_PRIOR.get(mask_dict["category"])
+            if prior is not None:
+                implied = _implied_extent(mask_array, points_cam, intrinsics_cache[frame])
+                sanity.append((mask_dict["category"],
+                               [implied[0] / prior[0], implied[1] / prior[1]],
+                               _heading_offset_deg(box),
+                               # Retention: how much of the height the mask implies
+                               # survived into the raw fit. Measured pre-anchoring,
+                               # which would otherwise force it to ~1 and hide the
+                               # depth-band slicing it exists to detect.
+                               float(box[5]) / max(implied[1], 1e-6)))
+            if ANCHOR_BOXES_TO_MASK:
+                box = _anchor_box_to_mask(box, mask_array, points_cam,
+                                          intrinsics_cache[frame], mask_dict["category"])
+            entry["boxes"].append(box)
             entry["names"].append(mask_dict["category"])
             entry["scores"].append(mask_dict["score"])
 
@@ -357,6 +902,7 @@ def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
     print(f"Lifted {sum(len(v['boxes']) for v in boxes_by_frame.values())} boxes and "
           f"{lights} traffic lights across {len(boxes_by_frame)} frames "
           f"({skipped} masks skipped).")
+    _report_sanity(sanity)
 
     if lane_masks_dir is not None:
         lanes = _lift_lanes(boxes_by_frame, frames_dir, lane_masks_dir, xyz_dir,

@@ -388,6 +388,32 @@ def draw_polygon_depth(canvas: np.ndarray,
     cv2.fillConvexPoly(canvas, hull_uv, col)
 
 
+# Pixel coordinates are clamped to this before rasterising. Off-screen corners
+# are legitimate -- a truncated object genuinely continues past the frame edge --
+# but a corner near the camera plane projects to a coordinate large enough to
+# overflow int32, which yields a garbage polygon rather than a clipped one.
+PIXEL_CLAMP = 100000
+
+
+def project_points_unclipped(points_cam, K):
+    """(N,3) camera-frame points -> (N,2) float pixel coords, off-image included.
+
+    Unlike project_points_cam this keeps points outside the frame instead of
+    flagging them invalid, because a cuboid may be mostly off-screen and still
+    have visible faces; only the near plane and PIXEL_CLAMP are enforced.
+    """
+    z = np.maximum(points_cam[:, 2], 1e-3)
+    u = K[0, 0] * points_cam[:, 0] / z + K[0, 2]
+    v = K[1, 1] * points_cam[:, 1] / z + K[1, 2]
+    return np.clip(np.stack([u, v], axis=1), -PIXEL_CLAMP, PIXEL_CLAMP)
+
+
+def poly_intersects_image(poly, width, height) -> bool:
+    """Whether a polygon's bounding box overlaps the canvas at all."""
+    return bool(poly[:, 0].max() >= 0 and poly[:, 0].min() < width and
+                poly[:, 1].max() >= 0 and poly[:, 1].min() < height)
+
+
 def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
     """
     在一张 canvas（H×W×3）上，将所有车辆的 3D 立方体面进行深度排序后填充：
@@ -443,11 +469,17 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
         # 3.3) 转到相机坐标系
         pts_cam = (T_w2c[:3, :3] @ corners_world.T + T_w2c[:3, 3:4]).T  # (8,3)
 
-        # 3.4) 投影到像素平面，得到 uv 以及 valid mask
-        uv, valid = project_points_cam(pts_cam, K, (H, W))  # uv: (8,2)，valid: (8,)
+        # 3.4) 投影到像素平面（保留画面外的角点）
+        uv = project_points_unclipped(pts_cam, K)  # (8,2) float
 
-        # 如果 8 个顶点里可见的少于 4 个，就跳过这辆车
-        if valid.sum() < 4:
+        # Skip only what cannot contribute a pixel: a box entirely behind the
+        # camera, or one whose whole silhouette misses the canvas. The old test
+        # here required 4 of the 8 corners to land *inside* the image, which
+        # dropped every correctly-placed truncated object -- a truck at the
+        # frame edge continues off-screen, so most of its corners are outside
+        # and it vanished entirely instead of being drawn clipped.
+        in_front = pts_cam[:, 2] > 1e-3
+        if not in_front.any() or not poly_intersects_image(uv[in_front], W, H):
             continue
 
         # 3.5) 遍历 6 个面，收集可绘制的面
@@ -461,12 +493,14 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
             z_vals = pts_cam_face[:, 2].clip(0, depth_max)
             z_mean = float(np.mean(z_vals))
 
-            # 只要这个面有至少一个顶点有效（落在图像内），就继续
-            if not np.any(valid[idxs]):
-                continue
-
             # 顶点在图像平面上的整数像素坐标
-            poly_2d = np.array([uv[j] for j in idxs], dtype=np.int32)  # (4,2), dtype=int32
+            poly_2d = uv[idxs].astype(np.int32)  # (4,2)
+
+            # Keep a face whose polygon overlaps the canvas even when none of its
+            # own corners is inside it -- a near, wide face can span the frame
+            # with all four corners beyond the edges. cv2.fillConvexPoly clips.
+            if not poly_intersects_image(poly_2d, W, H):
+                continue
 
             faces_to_draw.append({
                 'poly': poly_2d,

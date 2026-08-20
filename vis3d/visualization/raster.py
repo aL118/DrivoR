@@ -101,26 +101,49 @@ def _boxes_ego_to_world(boxes, ego_yaw):
     return boxes
 
 
-def build_scenario_dict(scene: Scene, frame: Frame) -> dict:
-    """Builds the scenario dict ScenarioRenderer.observe() expects, from `frame`'s real (global) ego pose."""
-    ego_x, ego_y, ego_yaw = frame.ego_status.ego_pose
+def build_scenario_dict_from_values(map_api, ego_pose, boxes, names, traffic_lights) -> dict:
+    """
+    Builds the scenario dict ScenarioRenderer.observe() expects, from plain values
+    rather than a navsim Scene/Frame pair -- so callers that already hold a raw
+    openscene log dict (see scripts/vis3d/raster_navsim_log.py) can skip building
+    a Scene just to reach the same five fields.
+
+    :param map_api: nuplan-devkit map object for the frame's map_location
+    :param ego_pose: global (x, y, heading) of the ego, as Frame.ego_status.ego_pose
+    :param boxes: (N, 7) ego-frame boxes, as Annotations.boxes / anns['gt_boxes']
+    :param names: (N,) box class names, as Annotations.names / anns['gt_names']
+    :param traffic_lights: iterable of (lane_connector_id, is_red)
+    """
+    ego_x, ego_y, ego_yaw = ego_pose
     ego_pos = [float(ego_x), float(ego_y)]
     ego_yaw = float(ego_yaw)
-
-    gt_boxes_world = _boxes_ego_to_world(frame.annotations.boxes, ego_yaw)
 
     return {
         "ego_pos": ego_pos,
         "ego_heading": ego_yaw,
-        "map_features": _extract_map_features_lite(scene.map_api, ego_pos),
+        "map_features": _extract_map_features_lite(map_api, ego_pos),
         "traffic_lights": [
             (lane_id, is_red, pos)
-            for lane_id, is_red in frame.traffic_lights
-            for pos in [_traffic_light_position(scene.map_api, lane_id, ego_pos)]
+            for lane_id, is_red in traffic_lights
+            for pos in [_traffic_light_position(map_api, lane_id, ego_pos)]
             if pos is not None
         ],
-        "anns": {"gt_boxes_world": gt_boxes_world, "gt_names": frame.annotations.names},
+        "anns": {
+            "gt_boxes_world": _boxes_ego_to_world(np.asarray(boxes), ego_yaw),
+            "gt_names": names,
+        },
     }
+
+
+def build_scenario_dict(scene: Scene, frame: Frame) -> dict:
+    """Builds the scenario dict ScenarioRenderer.observe() expects, from `frame`'s real (global) ego pose."""
+    return build_scenario_dict_from_values(
+        scene.map_api,
+        frame.ego_status.ego_pose,
+        frame.annotations.boxes,
+        frame.annotations.names,
+        frame.traffic_lights,
+    )
 
 
 def render_rasterized_views(scene: Scene, frame: Frame, camera_channels) -> dict:

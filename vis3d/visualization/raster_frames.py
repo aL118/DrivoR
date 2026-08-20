@@ -37,6 +37,32 @@ from renderer import (COLOR_TABLE, draw_cuboids_with_occlusion, draw_polyline_de
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# --- debug overlay ------------------------------------------------------------
+# Colours are BGR: the debug marks are drawn straight onto the blended overlay
+# (which is BGR, unlike render_frame's RGB canvas) so they stay full-opacity
+# instead of being washed out by OVERLAY_ALPHA along with the boxes.
+DEBUG_SIGHT_BGR = (0, 190, 255)      # amber: ego -> object ground track
+DEBUG_HEADING_BGR = (80, 255, 80)    # green: fitted facing direction
+DEBUG_COLLAPSED_BGR = (60, 60, 255)  # red: facing has collapsed onto the sight line
+DEBUG_TEXT_BGR = (255, 255, 255)
+
+# Sight lines start here rather than at the ego origin, which sits directly
+# below the camera and therefore has camera-frame z = 0: it projects to
+# infinity, so a line anchored there has no drawable start point.
+DEBUG_SIGHT_START_M = 2.0
+
+# Segments are clipped to this depth before projecting. Not 0: a point at
+# z -> 0 projects to ~1e6 px, and passing that to cv2.line is pointless work.
+DEBUG_NEAR_M = 0.5
+
+# A heading this close to the object's own bearing from the camera is drawn red.
+# It means minAreaRect elected the viewing ray as the box's long axis instead of
+# the vehicle -- the box is a rod pointed at the camera, which reprojects far too
+# small and slides off its object as the fit wobbles. Matches
+# lift_frames_to_3d.py's HEADING_COLLAPSE_DEG, which reports the same thing
+# numerically at the end of a lifting run.
+DEBUG_COLLAPSE_DEG = 10.0
+
 
 def render_frame(boxes, camera, traffic_lights=(), lanes=()) -> np.ndarray:
     """Rasterizes `boxes`, `traffic_lights` and `lanes` (all ego frame) onto a
@@ -68,6 +94,103 @@ def render_frame(boxes, camera, traffic_lights=(), lanes=()) -> np.ndarray:
         intrinsics,
     )
     return canvas
+
+
+def _project_ego(points_ego, ego_to_camera: np.ndarray, intrinsics: np.ndarray):
+    """(N, 3) ego-frame points -> (N, 2) pixel coords and their camera-frame depths."""
+    points = np.asarray(points_ego, dtype=np.float64).reshape(-1, 3).T
+    camera = ego_to_camera[:3, :3] @ points + ego_to_camera[:3, 3:4]
+    depth = camera[2]
+    uv = (intrinsics @ camera)[:2] / np.maximum(depth, 1e-9)
+    return uv.T, depth
+
+
+def _draw_segment(image_bgr, start_ego, end_ego, ego_to_camera, intrinsics,
+                  color, thickness=2, arrow=False):
+    """Draws one ego-frame 3D segment, clipped to DEBUG_NEAR_M.
+
+    Written here rather than reusing renderer.draw_heading_arrow because that
+    one bails whenever an endpoint falls outside the image (`valid.all()`),
+    which drops exactly the close, large objects this overlay exists to
+    diagnose. cv2 clips off-image endpoints itself, so clipping in depth is
+    the only clipping actually needed.
+    """
+    start, end = np.asarray(start_ego, float), np.asarray(end_ego, float)
+    (_, _), depths = _project_ego([start, end], ego_to_camera, intrinsics)
+    z0, z1 = depths
+    if z0 < DEBUG_NEAR_M and z1 < DEBUG_NEAR_M:
+        return
+    # Both endpoints in front after clipping: move whichever is behind the near
+    # plane along the segment until it reaches it.
+    if z0 < DEBUG_NEAR_M:
+        start = start + (end - start) * (DEBUG_NEAR_M - z0) / (z1 - z0)
+    elif z1 < DEBUG_NEAR_M:
+        end = start + (end - start) * (DEBUG_NEAR_M - z0) / (z1 - z0)
+    uv, _ = _project_ego([start, end], ego_to_camera, intrinsics)
+    p0, p1 = (tuple(np.clip(p, -1e5, 1e5).astype(int)) for p in uv)
+    if arrow:
+        cv2.arrowedLine(image_bgr, p0, p1, color, thickness, tipLength=0.3)
+    else:
+        cv2.line(image_bgr, p0, p1, color, thickness, cv2.LINE_AA)
+
+
+def _draw_label(image_bgr, text, position_ego, ego_to_camera, intrinsics):
+    """Puts `text` at an ego point, with a dark outline so it stays readable
+    over both the bright raster and the photo."""
+    uv, depth = _project_ego([position_ego], ego_to_camera, intrinsics)
+    if depth[0] < DEBUG_NEAR_M:
+        return
+    u, v = uv[0]
+    if not (-200 <= u <= image_bgr.shape[1] + 200 and -200 <= v <= image_bgr.shape[0] + 200):
+        return
+    anchor = (int(u) + 6, int(v) - 6)
+    for color, thickness in (((0, 0, 0), 3), (DEBUG_TEXT_BGR, 1)):
+        cv2.putText(image_bgr, text, anchor, cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    color, thickness, cv2.LINE_AA)
+
+
+def draw_debug_overlay(image_bgr: np.ndarray, boxes, names, camera) -> np.ndarray:
+    """Annotates a blended overlay with what the pipeline believes about each box.
+
+    Per box: a sight line along the ground from the ego origin out to the box's
+    ground track (so every line radiates from where the program thinks the
+    camera is), a vertical riser from that ground point up to the box centre
+    (showing how far off the ground the box was placed), and an arrow along the
+    fitted heading -- drawn red when that heading has collapsed onto the sight
+    line, which is the signature of a box fitted to depth smear rather than to
+    an object. The label carries the fitted extent and range, so a box that
+    looks small on screen can be told apart from one that *is* small in metres.
+
+    Drawn in place on `image_bgr`, which is returned for convenience.
+    """
+    ego_to_camera = np.asarray(camera["ego_to_camera"], dtype=np.float64)
+    intrinsics = np.asarray(camera["intrinsics"], dtype=np.float64)
+
+    for index, box in enumerate(np.asarray(boxes, dtype=np.float64).reshape(-1, 7)):
+        x, y, z, length, width, height, yaw = box
+        name = names[index] if index < len(names) else "?"
+        bearing = np.arctan2(y, x)
+        # Folded to [0, 90]: the heading is only defined up to +-pi (it comes off
+        # the longer minAreaRect edge), so 180 deg apart is the same axis.
+        offset_deg = abs((np.degrees(yaw - bearing) + 90.0) % 180.0 - 90.0)
+        collapsed = offset_deg < DEBUG_COLLAPSE_DEG
+
+        _draw_segment(image_bgr, [DEBUG_SIGHT_START_M, 0.0, 0.0], [x, y, 0.0],
+                      ego_to_camera, intrinsics, DEBUG_SIGHT_BGR, thickness=1)
+        _draw_segment(image_bgr, [x, y, 0.0], [x, y, z],
+                      ego_to_camera, intrinsics, DEBUG_SIGHT_BGR, thickness=1)
+        # Arrow length is the box's own fitted length, so a rod-shaped box draws
+        # a conspicuously long arrow rather than a plausible fixed-size one.
+        _draw_segment(image_bgr, [x, y, z],
+                      [x + np.cos(yaw) * length, y + np.sin(yaw) * length, z],
+                      ego_to_camera, intrinsics,
+                      DEBUG_COLLAPSED_BGR if collapsed else DEBUG_HEADING_BGR,
+                      thickness=2, arrow=True)
+        _draw_label(image_bgr,
+                    f"{name} {length:.1f}x{width:.1f}x{height:.1f}m "
+                    f"@{np.hypot(x, y):.0f}m {offset_deg:.0f}deg",
+                    [x, y, z], ego_to_camera, intrinsics)
+    return image_bgr
 
 
 def overlay_on_frame(canvas_bgr: np.ndarray, frame_bgr: np.ndarray, alpha: float) -> np.ndarray:
@@ -103,8 +226,15 @@ def main():
                              "alpha-blended on top.")
     parser.add_argument("--overlay_alpha", type=float, default=0.6,
                         help="Opacity of the rasterized boxes in vis3d_overlay/ (0=invisible, 1=opaque).")
+    parser.add_argument("--debug", action="store_true",
+                        help="Annotate vis3d_overlay/ with per-box diagnostics: sight lines from "
+                             "the ego origin to each object, a riser to the box centre, the fitted "
+                             "heading (red when it has collapsed onto the sight line), and the "
+                             "fitted extent in metres. Needs --frames_dir.")
     parser.add_argument("--save_video", action="store_true")
     args = parser.parse_args()
+    if args.debug and args.frames_dir is None:
+        parser.error("--debug annotates vis3d_overlay/, which is only written with --frames_dir.")
 
     output_dir = Path(args.output_dir)
     if not output_dir.is_absolute():
@@ -146,6 +276,10 @@ def main():
                 print(f"Warning: {frames_dir / frame} not found, skipping overlay for {frame}")
             else:
                 overlay = overlay_on_frame(canvas_bgr, frame_bgr, args.overlay_alpha)
+                if args.debug:
+                    # After blending, so the annotations stay full-opacity.
+                    draw_debug_overlay(overlay, entry["boxes"], entry.get("names", []),
+                                       entry["camera"])
                 cv2.imwrite(str(overlay_dir / frame), overlay)
 
     print(f"Saved {len(list(vis_dir.iterdir()))} rendered frames to {vis_dir}")

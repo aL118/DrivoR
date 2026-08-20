@@ -16,7 +16,7 @@
 
 ############################### CONFIG ###############################
 VIDEO="changelane"                 # clip under data/YTB/
-RUN="2"      # output subdir ("" = clip dir itself)
+RUN="smooth"      # output subdir ("" = clip dir itself)
 
 # Stages to run. 1 = GPU needed, so sbatch this rather than running it here.
 RUN_STAGE1_MASKS=1               # objects (GroundingDINO+SAM)
@@ -31,6 +31,17 @@ REUSE_DEPTH_FROM=""
 
 LANE_THRESHOLD=0.5               # lane-line probability cut
 OVERLAY_ALPHA=0.6                # raster opacity over the frame
+
+# 1 = annotate vis3d_overlay/ with per-box diagnostics: amber sight lines from
+# the ego origin out to each object's ground track, a riser up to the box
+# centre, and the fitted heading as an arrow -- red when that heading has
+# collapsed onto the sight line (the box is then a rod pointed at the camera,
+# fitted to depth smear rather than to the object), green otherwise. Labels
+# carry the fitted extent in metres, so a box that merely looks small on screen
+# can be told apart from one that is small in metres. Stage 3 also prints a
+# size sanity check against per-class priors, which is what catches a wrong
+# focal length -- the one error nothing else in the pipeline can see.
+DEBUG_OVERLAY=0
 
 # Stage 1 masks cache their vocabulary: masks from before 'traffic light'
 # joined infer_frames.py contain none, so reusing them renders none.
@@ -118,5 +129,6 @@ conda activate vis3d
 python lift_frames_to_3d.py --output_dir $OUTPUT_DIR --frames_dir $FRAMES_DIR $LANE_FLAG
 
 # raster_frames.py imports renderer.py locally, so run it from visualization/.
+if [ "$DEBUG_OVERLAY" = 1 ]; then DEBUG_FLAG="--debug"; else DEBUG_FLAG=""; fi
 (cd visualization && python raster_frames.py --output_dir $OUTPUT_DIR \
-    --frames_dir $FRAMES_DIR --overlay_alpha $OVERLAY_ALPHA)
+    --frames_dir $FRAMES_DIR --overlay_alpha $OVERLAY_ALPHA $DEBUG_FLAG)
