@@ -34,7 +34,7 @@ COLOR_PALETTE = {
 
 
 def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Path,
-                    categories, save_vis: bool = False):
+                    categories, save_vis: bool = False, box_threshold: float = 0.3, text_threshold: float = 0.25):
     """
     Run GroundingSAM detection+segmentation over every frame in a directory.
 
@@ -44,6 +44,8 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
         output_dir: Directory to write mask_results_preds.json (and vis/ if save_vis).
         categories: List of open-vocabulary category names to detect.
         save_vis: Whether to save annotated visualizations alongside predictions.
+        box_threshold: GroundingDINO detection confidence floor.
+        text_threshold: GroundingDINO phrase-grounding floor.
     """
     frame_paths = sorted(
         p for p in frames_dir.iterdir()
@@ -54,7 +56,8 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
     output_preds = []
 
     for frame_path in tqdm(frame_paths):
-        bboxes, scores, labels, masks = grounding_sam(str(frame_path), categories)
+        bboxes, scores, labels, masks = grounding_sam(
+            str(frame_path), categories, box_threshold, text_threshold)
 
         # If there are no visible objects in a frame, skip it
         if len(bboxes) == 0:
@@ -104,6 +107,18 @@ def main():
                         help="Open-vocabulary category names to detect.")
     parser.add_argument("--save_vis", action="store_true",
                         help="Save annotated (boxes+masks) copies of each frame.")
+    parser.add_argument("--box_threshold", type=float, default=0.3,
+                        help="GroundingDINO detection confidence floor. Raising it trades "
+                             "recall for precision, but on this footage it does NOT buy "
+                             "better masks: median mask fill is flat at 75-77%% across every "
+                             "score bin, so 0.30 -> 0.50 discards 55%% of detections and "
+                             "leaves mask quality unchanged. Leaky masks do concentrate "
+                             "below 0.50 (20-27%% under 65%% fill, against 1-3%% above), so "
+                             "it helps a little -- but at a steep cost in recall.")
+    parser.add_argument("--text_threshold", type=float, default=0.25,
+                        help="GroundingDINO phrase-grounding floor: how confidently a box "
+                             "must match its category word. Raise it when objects are "
+                             "labelled as the wrong category, not when masks are ragged.")
     args = parser.parse_args()
 
     frames_dir = Path(args.frames_dir).resolve()
@@ -112,7 +127,9 @@ def main():
         output_dir = ROOT / output_dir
 
     grounding_sam = GroundingSAM()
-    predict_frames(grounding_sam, frames_dir, output_dir, args.categories, save_vis=args.save_vis)
+    predict_frames(grounding_sam, frames_dir, output_dir, args.categories,
+                   save_vis=args.save_vis, box_threshold=args.box_threshold,
+                   text_threshold=args.text_threshold)
 
 
 if __name__ == "__main__":

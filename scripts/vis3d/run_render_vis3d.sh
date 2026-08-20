@@ -29,6 +29,26 @@ REUSE_MASKS_FROM=""
 REUSE_LANES_FROM=""              # "" + stage off = render without lanes
 REUSE_DEPTH_FROM=""
 
+# 1 = temporally filter each track's heading and extent after lifting. Boxes are fit one
+# frame at a time, so a heading can jump tens of degrees and come straight back
+# (15% of frames moved >10 deg, 2% >30 deg), which the per-face palette turns
+# into visible colour flicker as the top face grows or vanishes. Extent is worse
+# still -- 12% of frames change a box's size by over a quarter and the 99th
+# percentile is a doubling, which reads as the box wobbling like jello. Both
+# filters are medians, so they delete those spikes outright while a genuine turn
+# or collision passes through with no lag at all.
+#
+# Centre is never touched: lift_frames_to_3d.py anchors it to the mask, and
+# moving it would slide the box off its own detection. Extent shrinkage is capped
+# by MAX_SHRINK for the same reason -- boxes are lifted already shrunk to the
+# edge of their coverage floor, so shrinking is the only direction that loses it.
+SMOOTH_TRACKS=1
+YAW_WINDOW=5                     # frames in the heading median window (odd)
+YAW_INLIER_DEG=15                # headings within this of the median are averaged
+SIZE_WINDOW=5                    # frames in the extent median window (odd)
+SIZE_INLIER_FRAC=0.25            # extents within this fraction of the median are averaged
+MAX_SHRINK=0.90                  # extent filter may not shrink a box below this x its lifted size
+
 LANE_THRESHOLD=0.5               # lane-line probability cut
 OVERLAY_ALPHA=0.6                # raster opacity over the frame
 
@@ -129,6 +149,17 @@ conda activate vis3d
 python lift_frames_to_3d.py --output_dir $OUTPUT_DIR --frames_dir $FRAMES_DIR $LANE_FLAG
 
 # raster_frames.py imports renderer.py locally, so run it from visualization/.
+# --- Stage 3b: temporal heading + extent filter (CPU) ---
+# Rewrites boxes_3d.json in place: --yaw_only preserves every box and every other
+# field, so this is idempotent and safe to re-run without re-lifting.
+if [ "$SMOOTH_TRACKS" = 1 ]; then
+    python smooth_boxes.py --output_dir $OUTPUT_DIR --in_place \
+        --yaw_window $YAW_WINDOW --yaw_inlier_deg $YAW_INLIER_DEG \
+        --size_window $SIZE_WINDOW --size_inlier_frac $SIZE_INLIER_FRAC \
+        --max_shrink $MAX_SHRINK \
+        --out $OUTPUT_DIR/boxes_3d.json
+fi
+
 if [ "$DEBUG_OVERLAY" = 1 ]; then DEBUG_FLAG="--debug"; else DEBUG_FLAG=""; fi
 (cd visualization && python raster_frames.py --output_dir $OUTPUT_DIR \
     --frames_dir $FRAMES_DIR --overlay_alpha $OVERLAY_ALPHA $DEBUG_FLAG)

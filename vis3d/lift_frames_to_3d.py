@@ -116,6 +116,27 @@ HEADING_COLLAPSE_DEG = 10.0
 # Below this many detections a class's ratios are too noisy to report on.
 MIN_SANITY_SAMPLES = 20
 
+# Two detections in the same frame whose masks overlap by more than this are
+# taken to be the same object, and only the higher-scoring one is lifted.
+#
+# The detector emits the same mask twice under different labels -- frame 80 of
+# the beepbeep clip carries a truck (0.39) and a car (0.33) at mask IoU 1.00.
+# Both get lifted, and because the box's proportions come from its class prior
+# they land as two very differently shaped boxes on one vehicle, which reads as
+# the box flipping from lying down to standing up between frames. Suppression is
+# class-agnostic for exactly that reason: a per-class NMS inside the detector
+# cannot see the pair, since they belong to different classes.
+DUPLICATE_MASK_IOU = 0.7
+
+# ... and a mask this far *inside* a higher-scoring one is taken to be the same
+# object too, even when their IoU is low. A nested pair has a small intersection
+# relative to the union, so IoU alone never sees it: a leaky mask that swallowed
+# a neighbour scored IoU 0.42 against the tight mask it contained, well under
+# DUPLICATE_MASK_IOU, and both were lifted -- drawing a box inside a box. 24 such
+# pairs in the beepbeep clip, against 26 that IoU already catches.
+DUPLICATE_MASK_CONTAINMENT = 0.8
+
+
 # Anchor every fitted box to its own 2D detection: the rendered cuboid is
 # required to cover that detection's mask bounding box and is never allowed to
 # shrink inside it. Set False to keep the raw point-cloud fit.
@@ -836,8 +857,58 @@ def _lift_lanes(boxes_by_frame: dict, frames_dir: Path, lane_masks_dir: Path,
     return lifted
 
 
+def _suppress_duplicate_masks(masks_json):
+    """Drops detections whose mask duplicates or nests inside a higher-scoring one.
+
+    Two tests, because they catch different failures. IoU catches the detector
+    emitting one mask twice under different labels; containment catches one mask
+    swallowing another, where the intersection is large relative to the smaller
+    mask but small relative to the union.
+
+    Ties go to the higher score, which is the conventional NMS choice but not
+    always the better mask: the leaky container often outscores the tight mask it
+    contains (0.37 vs 0.35 in frame 66, at 59% vs 79% fill). Score does not
+    predict mask quality on this footage, so there is no principled reordering
+    available here -- fixing that means better masks, not better arbitration.
+    """
+    by_frame = {}
+    for detection in masks_json:
+        by_frame.setdefault(detection["frame"], []).append(detection)
+
+    kept, dropped = [], 0
+    for detections in by_frame.values():
+        order = sorted(detections, key=lambda d: -d["score"])
+        decoded, survivors = [], []
+        for detection in order:
+            mask_array = mask_utils.decode(detection["mask"]).astype(bool)
+            area = np.count_nonzero(mask_array)
+            duplicate = False
+            for other in decoded:
+                intersection = np.count_nonzero(mask_array & other)
+                if not intersection:
+                    continue
+                union = np.count_nonzero(mask_array | other)
+                smaller = min(area, np.count_nonzero(other))
+                if (intersection / union > DUPLICATE_MASK_IOU
+                        or intersection / smaller > DUPLICATE_MASK_CONTAINMENT):
+                    duplicate = True
+                    break
+            if duplicate:
+                dropped += 1
+                continue
+            decoded.append(mask_array)
+            survivors.append(detection)
+        kept.extend(survivors)
+    if dropped:
+        print(f"Suppressed {dropped} duplicate masks (IoU > {DUPLICATE_MASK_IOU} or "
+              f"containment > {DUPLICATE_MASK_CONTAINMENT} with a higher-scoring "
+              f"detection in the same frame).")
+    return kept
+
+
 def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
                 lane_masks_dir: Path = None) -> dict:
+    masks_json = _suppress_duplicate_masks(masks_json)
     boxes_by_frame = {}
     intrinsics_cache = {}
     frame_cache = {}

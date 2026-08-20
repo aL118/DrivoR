@@ -8,7 +8,7 @@ import cv2
 
 frame_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/data/YTB/beepbeep/3/vis3d_overlay"
 output_dir = "/fs/nexus-projects/sim2real/aliu/DrivoR/scripts/vis3d/videos"
-output_name = "beepbeep_smooth"
+output_name = "beepbeep_3_smoothed"
 fps = 20.0
 pattern = None  # e.g. "*.jpg"; None = auto-detect *.jpg/*.jpeg/*.png
 
