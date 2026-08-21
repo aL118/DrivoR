@@ -414,6 +414,36 @@ def poly_intersects_image(poly, width, height) -> bool:
                 poly[:, 1].max() >= 0 and poly[:, 1].min() < height)
 
 
+# A face is clipped against this plane before it is projected. A corner behind
+# the camera has no projection at all, and clamping its pixel coordinate
+# (project_points_unclipped) turns the face into a polygon whose edges sweep
+# across the frame instead of a clipped one; clipping in camera space keeps
+# exactly the part the camera can see. Not 0: a vertex left sitting on the
+# camera plane still divides by ~0 when projected.
+NEAR_PLANE_M = 0.05
+
+
+def clip_polygon_near(points_cam, near=NEAR_PLANE_M):
+    """Sutherland-Hodgman clip of a camera-frame polygon against z >= near.
+
+    Returns the (M, 3) visible part, empty when the polygon lies entirely
+    behind the near plane. Convexity is preserved, so the result is still safe
+    to hand to cv2.fillConvexPoly -- it just may have five corners instead of
+    four, where the plane cuts across a face.
+    """
+    points = np.asarray(points_cam, dtype=np.float64)
+    kept = []
+    for i in range(len(points)):
+        current, following = points[i], points[(i + 1) % len(points)]
+        current_in, following_in = current[2] >= near, following[2] >= near
+        if current_in:
+            kept.append(current)
+        if current_in != following_in:
+            t = (near - current[2]) / (following[2] - current[2])
+            kept.append(current + t * (following - current))
+    return np.array(kept, dtype=np.float64) if kept else np.empty((0, 3))
+
+
 def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
     """
     在一张 canvas（H×W×3）上，将所有车辆的 3D 立方体面进行深度排序后填充：
@@ -423,6 +453,21 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
     - T_w2c: 4×4 世界到相机的变换矩阵
     - K:      3×3 相机内参
     - depth_max: 用于裁剪深度时的最大深度（如果 Z 超过该值，就当作 depth_max 处理）
+
+    Objects are ordered as wholes, by the depth of their nearest corner, and
+    only then are one object's own faces ordered among themselves. Sorting
+    every face of every object into one list -- which is what this used to do
+    -- lets two objects interleave, and that is not a thing solid vehicles can
+    do: a distant car whose box fell inside the long axis of a nearer van's
+    box was drawn over the van's far face, so the small far box sat on top of
+    the big near one. Face-level sorting is only needed for geometry that can
+    interpenetrate; within one convex box, back-to-front by mean depth is
+    exact.
+
+    The nearest corner rather than the centre decides the order because these
+    boxes vary hugely in length: a 9 m van and a 2 m car can share a centre
+    depth to within 10 cm while the van's nose is 4 m nearer, and it is the
+    nose that the viewer sees in front.
     """
     H, W = canvas.shape[:2]
 
@@ -447,8 +492,8 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
         [4, 5, 6, 7],  # bottom面
     ]
 
-    # ---- 3) 收集所有要绘制的“面” ----
-    faces_to_draw = []  # 列表中每项：{'poly': np.int32((4,2)), 'depth': float, 'base_color': (B,G,R)}
+    # ---- 3) 收集所有要绘制的“物体”，每个带自己的面 ----
+    objects_to_draw = []  # 每项：{'near': float, 'faces': [{'poly', 'depth', 'base_color'}]}
 
     num_vehicles = bboxes.shape[0]
     for vi in range(num_vehicles):
@@ -483,18 +528,20 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
             continue
 
         # 3.5) 遍历 6 个面，收集可绘制的面
+        faces = []
         for fi, idxs in enumerate(face_indices):
-            pts_cam_face = pts_cam[idxs]  # (4,3)
-            # 如果这个面所有顶点都在相机后方，就跳过
-            if np.all(pts_cam_face[:, 2] <= 0):
+            # Near-plane clip first: a face with a corner behind the camera has
+            # no meaningful projection until the invisible part is cut away.
+            poly_cam = clip_polygon_near(pts_cam[idxs])
+            if len(poly_cam) < 3:
                 continue
 
             # 计算这个面顶点的平均深度，并 clamp 到 [0, depth_max]
-            z_vals = pts_cam_face[:, 2].clip(0, depth_max)
+            z_vals = poly_cam[:, 2].clip(0, depth_max)
             z_mean = float(np.mean(z_vals))
 
             # 顶点在图像平面上的整数像素坐标
-            poly_2d = uv[idxs].astype(np.int32)  # (4,2)
+            poly_2d = project_points_unclipped(poly_cam, K).astype(np.int32)
 
             # Keep a face whose polygon overlaps the canvas even when none of its
             # own corners is inside it -- a near, wide face can span the frame
@@ -502,18 +549,30 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
             if not poly_intersects_image(poly_2d, W, H):
                 continue
 
-            faces_to_draw.append({
+            faces.append({
                 'poly': poly_2d,
                 'depth': z_mean,
                 'base_color': base_face_colors[fi]
             })
 
-    # ---- 4) 根据 depth 从大（最远）到小（最近）排序 ----
-    faces_to_draw.sort(key=lambda x: x['depth'], reverse=True)
+        if not faces:
+            continue
+        # Straddling the camera plane gives a negative minimum; floored at 0 so
+        # such a box sorts as the nearest thing there is, which it is.
+        objects_to_draw.append({
+            'near': float(max(pts_cam[:, 2].min(), 0.0)),
+            'faces': faces,
+        })
+
+    # ---- 4) 物体从远到近排序，物体内部的面同样从远到近 ----
+    objects_to_draw.sort(key=lambda o: o['near'], reverse=True)
+    faces_to_draw = [face
+                     for obj in objects_to_draw
+                     for face in sorted(obj['faces'], key=lambda f: f['depth'], reverse=True)]
 
     # ---- 5) 按顺序绘制所有面，并做深度衰减（越远越暗） ----
     for face in faces_to_draw:
-        poly       = face['poly']         # (4,2) 的 int32
+        poly       = face['poly']         # (M,2) 的 int32
         depth_mean = face['depth']        # 平均深度
         base_B, base_G, base_R = face['base_color']
 
@@ -526,7 +585,6 @@ def draw_cuboids_with_occlusion(canvas, bboxes, T_w2c, K, depth_max=120.0):
         R = int(base_R * alpha)
 
         cv2.fillConvexPoly(canvas, poly, (B, G, R), cv2.LINE_AA)
-
 
 
 def vehicle_corners_local(L, W, H):

@@ -137,6 +137,93 @@ DUPLICATE_MASK_IOU = 0.7
 DUPLICATE_MASK_CONTAINMENT = 0.8
 
 
+# A detection whose mask spans this fraction of the image width *and* reaches
+# the bottom edge *and* recurs unchanged elsewhere in the clip is the ego's own
+# bonnet, and is never lifted.
+#
+# The detector has no idea the camera is bolted to a car, so it labels the hood
+# in front of the lens a "car" like any other. On changelane that fired in 135
+# frames, and because the mask is a band across the whole frame with no depth
+# structure to speak of, the fit came back as a 20 x 8 x 6.7 m "car" centred
+# 6.3 m under the road -- a slab painted across the bottom of those frames, and
+# (correctly, given its geometry) sorted in front of every real vehicle.
+#
+# The first two tests are geometric rather than a size sanity check, because the
+# size is only a symptom: what identifies the bonnet is that it subtends the
+# entire horizontal field of view while resting on the bottom edge. Nothing the
+# camera is merely *looking* at can do that -- a 1.8 m car would have to be
+# 2.5 m away, and would then tower up the frame rather than sit in a band along
+# the bottom.
+#
+# Those two alone are not enough, and the case that breaks them is the one that
+# matters most in this footage. When a vehicle hits the ego, SAM merges it with
+# the bonnet into a single full-width, bottom-touching mask -- so a purely
+# geometric test deletes the struck car at the exact frames of the collision,
+# which is the event the clip exists to show. On changelane that is frames
+# 83-91, where the black car coming across the lane is only ever detected merged
+# into the bonnet.
+#
+# EGO_MASK_MIN_RECURRENCE is what separates them, and the discriminator is
+# motion: the bonnet is rigidly attached to the camera, so its mask is the same
+# pixels in every frame it appears in, while a struck vehicle moves and deforms
+# and is gone within a second. Measured on changelane, at
+# EGO_MASK_RECURRENCE_IOU: every one of the 126 genuine bonnet masks matches 125
+# others, and each of the 9 collision masks matches at most 1. A clip whose
+# bonnet is detected fewer than EGO_MASK_MIN_RECURRENCE times keeps it, which is
+# the right way round to fail -- a spurious slab is a blemish, a deleted crash
+# is the whole point of the clip.
+EGO_MASK_WIDTH_FRACTION = 0.9
+EGO_MASK_BOTTOM_MARGIN_PX = 2
+EGO_MASK_RECURRENCE_IOU = 0.95
+EGO_MASK_MIN_RECURRENCE = 5
+
+
+# A detection that is all three of these at once is a piece of the scene the
+# detector has labelled a vehicle, and is never lifted:
+#   - sprawling: bigger than SURFACE_MASK_AREA_FRACTION of the frame,
+#   - flat: wider than SURFACE_MASK_ASPECT times its own height,
+#   - hollow: filling less than SURFACE_MASK_FILL of its own bounding box.
+#
+# The case is the wet asphalt between the ego and the traffic ahead, which
+# GroundingDINO returns as a "car" at score 0.30-0.34 for the last 17 frames of
+# changelane -- a 750 x 220 px sheet of road that lifts into a 4.9 x 2.0 x 1.6 m
+# box floating over the lane in front of the bonnet.
+#
+# All three conditions are needed because each one alone throws away real
+# vehicles on this footage. Hollow alone takes the ragged partial masks of
+# distant cars (fill 0.23-0.31 at 1-5 k px). Flat alone takes a car overtaking
+# at arm's length, seen side-on across 1016 px (frame 92). Sprawling alone takes
+# every close truck. Together they describe something no vehicle can be: a large
+# region that is much wider than it is tall *and* mostly empty inside its own
+# bounding box -- i.e. a surface wrapping around the things standing on it,
+# which is exactly what the road does and what a vehicle's own silhouette never
+# does.
+#
+# Depth cannot referee this, which is why the test is 2D. The obvious check --
+# do these points lie in the road plane rather than above it? -- fails on
+# UniDepth's output: the road mask's lifted points straddle z = 0 by +-1 m and
+# real cars come back with median heights as low as -1.8 m, so the two
+# populations overlap completely.
+#
+# A mask reaching within SURFACE_MASK_BOTTOM_CLEARANCE of the bottom edge is
+# exempt whatever its shape, because that is where a collision appears: a
+# vehicle striking the ego merges with the bonnet into a wide, bottom-touching
+# mask whose fill (0.42 on changelane frame 86) sits close enough to
+# SURFACE_MASK_FILL to be at risk. Deleting a blemish is worth a shape
+# heuristic; deleting the moment of impact is not, so the heuristic is not
+# allowed to reach there. The road the detector does latch onto is bounded below
+# by the ego's own bonnet and clears the edge by 134 px, so nothing is lost --
+# and on a clip with no bonnet in shot the exemption merely lets a road blob
+# through, which is the harmless direction.
+#
+# Measured: fires on those 17 frames and on nothing else across changelane,
+# beepbeep, redlight and snowcrash (9485 detections).
+SURFACE_MASK_AREA_FRACTION = 0.02
+SURFACE_MASK_ASPECT = 2.5
+SURFACE_MASK_FILL = 0.40
+SURFACE_MASK_BOTTOM_CLEARANCE = 0.05   # of image height
+
+
 # Anchor every fitted box to its own 2D detection: the rendered cuboid is
 # required to cover that detection's mask bounding box and is never allowed to
 # shrink inside it. Set False to keep the raw point-cloud fit.
@@ -857,6 +944,81 @@ def _lift_lanes(boxes_by_frame: dict, frames_dir: Path, lane_masks_dir: Path,
     return lifted
 
 
+def _suppress_ego_masks(masks_json):
+    """Drops detections of the car the camera is mounted on.
+
+    Two stages, for the reasons set out at EGO_MASK_WIDTH_FRACTION. First the
+    geometry -- a mask spanning most of the frame width and reaching its bottom
+    edge -- which is necessary but not sufficient, because a vehicle that hits
+    the ego gets merged into the bonnet's own mask. Then recurrence, which is
+    what tells the two apart: the bonnet is bolted to the camera and comes back
+    as the same pixels every time, a struck car does not.
+
+    Runs before duplicate suppression so the bonnet cannot win a containment
+    test against a real detection sitting on it.
+
+    The first stage works off the RLE bounding box, which needs no allocation;
+    only the survivors of it are paired up for the O(n^2) IoU, and those are a
+    few per cent of a clip's detections.
+    """
+    candidates = []
+    for index, detection in enumerate(masks_json):
+        height, width = detection["mask"]["size"]
+        _, top, box_width, box_height = mask_utils.toBbox(detection["mask"])
+        if (box_width >= EGO_MASK_WIDTH_FRACTION * width
+                and top + box_height >= height - EGO_MASK_BOTTOM_MARGIN_PX):
+            candidates.append(index)
+    if not candidates:
+        return masks_json
+
+    rles = [masks_json[i]["mask"] for i in candidates]
+    overlaps = np.asarray(mask_utils.iou(rles, rles, [0] * len(rles)))
+    np.fill_diagonal(overlaps, 0.0)          # a mask always matches itself
+    recurrence = (overlaps >= EGO_MASK_RECURRENCE_IOU).sum(axis=1)
+    ego = {index for index, count in zip(candidates, recurrence)
+           if count >= EGO_MASK_MIN_RECURRENCE}
+
+    kept = [d for i, d in enumerate(masks_json) if i not in ego]
+    if ego:
+        print(f"Suppressed {len(ego)} ego-vehicle masks (spanning over "
+              f"{EGO_MASK_WIDTH_FRACTION:.0%} of the frame width, touching its bottom "
+              f"edge, and recurring unchanged in at least {EGO_MASK_MIN_RECURRENCE} "
+              f"other frames -- the camera's own bonnet).")
+    if len(candidates) > len(ego):
+        print(f"  ... and kept {len(candidates) - len(ego)} that matched the geometry "
+              f"but not the recurrence: a bonnet-shaped mask that does not repeat is "
+              f"something the ego has run into, merged with the bonnet.")
+    return kept
+
+
+def _suppress_surface_masks(masks_json):
+    """Drops detections that are a piece of the scene rather than an object.
+
+    Sprawling, flat and hollow all at once, and clear of the bottom edge, as set
+    out at SURFACE_MASK_FILL -- the signature of the road surface being returned
+    as a vehicle. Like _suppress_ego_masks this runs off the RLE bounding box and
+    area, so it costs nothing per detection.
+    """
+    kept, dropped = [], 0
+    for detection in masks_json:
+        height, width = detection["mask"]["size"]
+        _, top, box_width, box_height = mask_utils.toBbox(detection["mask"])
+        area = float(mask_utils.area(detection["mask"]))
+        if (area > SURFACE_MASK_AREA_FRACTION * width * height
+                and box_width > SURFACE_MASK_ASPECT * max(box_height, 1.0)
+                and area < SURFACE_MASK_FILL * max(box_width * box_height, 1.0)
+                and top + box_height < (1.0 - SURFACE_MASK_BOTTOM_CLEARANCE) * height):
+            dropped += 1
+            continue
+        kept.append(detection)
+    if dropped:
+        print(f"Suppressed {dropped} surface masks (over "
+              f"{SURFACE_MASK_AREA_FRACTION:.0%} of the frame, over "
+              f"{SURFACE_MASK_ASPECT}x wider than tall, and filling under "
+              f"{SURFACE_MASK_FILL:.0%} of their own bounding box -- road, not vehicles).")
+    return kept
+
+
 def _suppress_duplicate_masks(masks_json):
     """Drops detections whose mask duplicates or nests inside a higher-scoring one.
 
@@ -908,7 +1070,8 @@ def _suppress_duplicate_masks(masks_json):
 
 def lift_frames(masks_json, xyz_dir: Path, frames_dir: Path = None,
                 lane_masks_dir: Path = None) -> dict:
-    masks_json = _suppress_duplicate_masks(masks_json)
+    masks_json = _suppress_duplicate_masks(
+        _suppress_surface_masks(_suppress_ego_masks(masks_json)))
     boxes_by_frame = {}
     intrinsics_cache = {}
     frame_cache = {}

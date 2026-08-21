@@ -18,14 +18,16 @@ always lands on the painted marking. The plane only decides where along the
 ray the point sits, which affects the exported 3D coordinates and the
 renderer's depth shading -- not the alignment.
 
-That invariance is also why a bad plane is easy to miss, and why both guards
+That invariance is also why a bad plane is easy to miss, and why the guards
 here act on the extension rather than on the drawn overlay. A plane is only
 used if it actually explains the lane points (MIN_PLANE_INLIER_FRACTION),
 falling back to flat ground when the frame's depth is too degenerate to define
-a surface; and each extended stretch stops where it leaves the frame
-(EXTEND_FRAME_MARGIN). Without them, a frame whose depth had collapsed fitted
-planes tilted up to 41 degrees and offset by 26 m, and the extension followed
-one 6 m under the road and 15000 px off the side of the image.
+a surface; each extended stretch stops where it stops receding to the horizon
+(_keep_receding), and again where it leaves the frame (EXTEND_FRAME_MARGIN).
+Without them, a frame whose depth had collapsed fitted planes tilted up to 41
+degrees and offset by 26 m, and the extension followed one 6 m under the road
+and 15000 px off the side of the image, or up over the horizon and out of the
+top of the frame as a line ruled across the sky.
 
 Expect the fitted plane to be noticeably tilted rather than z = 0. The ego
 frame here (lift_frames_to_3d._camera_to_ego) is a pure axis remap of the
@@ -150,6 +152,12 @@ MAX_EXTEND_SLOPE = 0.35
 # depth supports a sane plane (beepbeep, redlight) produce no extended vertex
 # beyond it at all, while the degenerate frames overshoot it by ten times.
 EXTEND_FRAME_MARGIN = 1.0
+
+# Slack, in pixels, on the "an extension must recede" test below. The vertices
+# are samples of a straight line on a plane, so their image rows are exactly
+# monotonic when the plane is sane; this only absorbs a vertex that barely
+# moves at all.
+EXTEND_ROW_TOLERANCE = 0.5
 
 
 def _fit_ground_plane(points_ego: np.ndarray):
@@ -278,6 +286,36 @@ def _keep_inside_frame(points: np.ndarray, intrinsics: np.ndarray, camera_height
     return points if len(outside) == 0 else points[:outside[0]]
 
 
+def _keep_receding(points: np.ndarray, anchor: np.ndarray, at_far_end: bool,
+                   intrinsics: np.ndarray, camera_height: float) -> np.ndarray:
+    """Trims `points` -- ordered outward from the measured end at `anchor` --
+    at the first vertex that walks the wrong way up the image.
+
+    Road surface recedes to a horizon: step away from the ego along a lane and
+    each vertex projects higher in the frame (smaller row), step back towards
+    the ego and each projects lower. That holds for any plane the camera is
+    above and looking along, so an extension that breaks it is following a
+    plane that is not a road.
+
+    This is the one artefact EXTEND_FRAME_MARGIN cannot catch, because it stays
+    comfortably inside the frame. Measured on changelane: a jam frame whose
+    depth put the road at a 10 degree downward tilt sent the near extension of
+    the ego's own lane *up* over the horizon -- 2 m in front of the car and
+    drawn off the top edge, so the lane read as a line ruled across the sky --
+    while the far extension of the same lane sank steadily below the measured
+    end it grew out of. Both directions are wrong in the same way and both stop
+    here, at the first vertex, leaving the measured part untouched.
+    """
+    if len(points) == 0:
+        return points
+    rows = _project_ego(np.concatenate([anchor[None], points]),
+                        intrinsics, camera_height)[:, 1]
+    # Rows must fall along a near extension and rise along a far one.
+    steps = np.diff(rows) * (-1.0 if at_far_end else 1.0)
+    bad = np.nonzero(~(np.isfinite(steps) & (steps >= -EXTEND_ROW_TOLERANCE)))[0]
+    return points if len(bad) == 0 else points[:bad[0]]
+
+
 def _lateral_fit(points: np.ndarray, at_far_end: bool):
     """Fits y = m*x + b to one end of a lane, returning (m, b).
 
@@ -334,8 +372,10 @@ def _extend(points: np.ndarray, plane, intrinsics: np.ndarray, camera_height: fl
     The measured vertices are kept untouched in the middle; only the added
     stretches are model-generated. Heights come from the ground plane, so the
     extension stays on the same surface the lane was lifted onto -- and each
-    stretch stops where it leaves the frame, so a badly fitted plane truncates
-    the extension instead of flinging it across the image (EXTEND_FRAME_MARGIN).
+    stretch stops as soon as it stops behaving like a road, either by ceasing to
+    recede towards the horizon (_keep_receding) or by leaving the frame
+    (EXTEND_FRAME_MARGIN), so a badly fitted plane truncates the extension
+    instead of flinging it across the image.
     """
     if np.ptp(points[:, 0]) < MIN_SPAN_TO_EXTEND:
         return points
@@ -361,6 +401,8 @@ def _extend(points: np.ndarray, plane, intrinsics: np.ndarray, camera_height: fl
         # truncation always keeps the end that adjoins them.
         if not at_far_end:
             piece = piece[::-1]
+        piece = _keep_receding(piece, ordered[-1] if at_far_end else ordered[0],
+                               at_far_end, intrinsics, camera_height)
         piece = _keep_inside_frame(piece, intrinsics, camera_height, image_shape)
         if not at_far_end:
             piece = piece[::-1]

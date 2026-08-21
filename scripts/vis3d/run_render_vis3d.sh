@@ -48,6 +48,15 @@ YAW_INLIER_DEG=15                # headings within this of the median are averag
 SIZE_WINDOW=5                    # frames in the extent median window (odd)
 SIZE_INLIER_FRAC=0.25            # extents within this fraction of the median are averaged
 MAX_SHRINK=0.90                  # extent filter may not shrink a box below this x its lifted size
+# Drop every box of a track seen in fewer than this many frames. A detection
+# that fires once and is gone -- typically oncoming traffic across the divider,
+# caught for a single frame -- pops a box into existence and out again, which
+# reads worse in a video than simply not drawing it. 0 keeps them all.
+MIN_TRACK_LEN=3
+# ... and the mirror image: interpolate a track's box across dropouts of up to
+# this many consecutive frames, so an object the detector momentarily loses does
+# not blink out and back. 0 leaves the holes.
+MAX_FILL=3
 
 LANE_THRESHOLD=0.5               # lane-line probability cut
 OVERLAY_ALPHA=0.6                # raster opacity over the frame
@@ -150,13 +159,16 @@ python lift_frames_to_3d.py --output_dir $OUTPUT_DIR --frames_dir $FRAMES_DIR $L
 
 # raster_frames.py imports renderer.py locally, so run it from visualization/.
 # --- Stage 3b: temporal heading + extent filter (CPU) ---
-# Rewrites boxes_3d.json in place: --yaw_only preserves every box and every other
-# field, so this is idempotent and safe to re-run without re-lifting.
+# Rewrites boxes_3d.json in place: --in_place leaves every surviving box where the
+# lifter anchored it and preserves every other field, so this is safe to re-run
+# without re-lifting. Still idempotent with MIN_TRACK_LEN and MAX_FILL on -- a
+# second pass re-associates the survivors into the same tracks, all of them long
+# enough and none of them with a hole left to fill.
 if [ "$SMOOTH_TRACKS" = 1 ]; then
     python smooth_boxes.py --output_dir $OUTPUT_DIR --in_place \
         --yaw_window $YAW_WINDOW --yaw_inlier_deg $YAW_INLIER_DEG \
         --size_window $SIZE_WINDOW --size_inlier_frac $SIZE_INLIER_FRAC \
-        --max_shrink $MAX_SHRINK \
+        --max_shrink $MAX_SHRINK --min_track_len $MIN_TRACK_LEN --max_fill $MAX_FILL \
         --out $OUTPUT_DIR/boxes_3d.json
 fi
 

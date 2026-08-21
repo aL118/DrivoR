@@ -10,6 +10,14 @@ Boxes carry no track ids, so this associates them across frames first (greedy
 nearest-centroid within a class), then runs a Gaussian filter along time over
 each track's centre, extent and heading.
 
+Association also decides which boxes are objects at all, in both directions: a
+track seen in one or two frames of a clip is a detector flicker, not a vehicle,
+and --min_track_len deletes it everywhere it appeared; a track that goes missing
+for a frame or three in the middle is the same detector losing an object it is
+otherwise sure of, and --max_fill interpolates the hole shut. Either way a box
+stops blinking, which is what the eye picks up in a video long before it
+notices where the box actually is.
+
 Heading is smoothed on the doubled angle. `_fit_box` reads it off the longer
 minAreaRect edge, which is only defined up to +-pi, so exp(2i*yaw) is the
 quantity that is actually continuous; averaging raw yaw would drag a box
@@ -293,6 +301,89 @@ def smooth_track(rows, kernel, window: int, inlier_rad: float):
     return smoothed
 
 
+def _gap_fills(samples, name, max_fill):
+    """Interpolated boxes for the frames in the middle of a track that carry none.
+
+    The mirror of --min_track_len. A detector that fires once on nothing leaves a
+    box that pops into existence; one that misses an object it has been tracking
+    for a second leaves a hole, and a box vanishing for two frames and coming
+    back reads exactly as badly. Both are the detector being unreliable over a
+    handful of frames, and both are answered from the same fact -- how long the
+    track around them is.
+
+    This is the one place the in-place path moves a centre, and it has to: there
+    is no mask in a frame with no detection, so nothing to anchor to. Every
+    filled frame is bracketed by two real observations at most --max_fill apart,
+    which at 20 fps is 0.15 s, so a linear interpolation between them is well
+    inside the error of the boxes it is bridging.
+
+    :param samples: (frame index, box row, score) per observed frame, in order
+    :returns: (frame index, box row, name, score) per filled frame
+    """
+    if max_fill <= 0:
+        return []
+    fills = []
+    for (frame_a, row_a, score_a), (frame_b, row_b, score_b) in zip(samples, samples[1:]):
+        missing = frame_b - frame_a - 1
+        if not 1 <= missing <= max_fill:
+            continue
+        start, end = np.asarray(row_a, float), np.asarray(row_b, float)
+        for step in range(1, missing + 1):
+            weight = step / (missing + 1.0)
+            row = (1.0 - weight) * start + weight * end
+            # Heading on the doubled angle, as everywhere else here: yaw is only
+            # defined up to +-pi, so lerping it raw would swing a box through a
+            # half-turn whenever the two ends picked different representatives.
+            row[YAW] = np.angle((1.0 - weight) * np.exp(2j * start[YAW])
+                                + weight * np.exp(2j * end[YAW])) / 2.0
+            fills.append((frame_a + step, [float(v) for v in row], name,
+                          float((1.0 - weight) * score_a + weight * score_b)))
+    return fills
+
+
+def _insert_fills(out, frames, fills) -> int:
+    """Appends the interpolated boxes to their frames' parallel lists.
+
+    Appended rather than inserted in track order: nothing downstream reads any
+    meaning into a box's position within a frame, and appending leaves every
+    slot index the filtering pass used still valid.
+    """
+    for fi, row, name, score in fills:
+        entry = out[frames[fi]]
+        entry.setdefault("boxes", []).append(row)
+        entry.setdefault("names", []).append(name)
+        if "scores" in entry:
+            entry["scores"].append(score)
+    return len(fills)
+
+
+def _drop_slots(out, frames, dropped) -> int:
+    """Removes the listed box positions from each frame's parallel lists.
+
+    A box detected in one or two frames of a clip is a flicker, not an object:
+    the detector fires once on an oncoming vehicle across the divider, or on a
+    reflection, and the box pops into existence for a frame and is gone -- which
+    reads far worse in a video than the missing detection would. Association
+    already knows how long each object was actually seen, so this is the natural
+    place to act on it: a track that never lasted is removed everywhere it
+    appeared, rather than faded or interpolated into something it never was.
+
+    Not folded into the loop above: `boxes`, `names` and `scores` are addressed
+    by index throughout that pass, so deletions have to wait until the last
+    write is done. Descending order for the same reason -- popping slot 3 before
+    slot 5 would move slot 5.
+    """
+    removed = 0
+    for fi, slots in dropped.items():
+        entry = out[frames[fi]]
+        for slot in sorted(slots, reverse=True):
+            for field in ("boxes", "names", "scores"):
+                if field in entry and slot < len(entry[field]):
+                    entry[field].pop(slot)
+            removed += 1
+    return removed
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -312,6 +403,13 @@ def main():
                     help="Frames a track may go undetected and still continue.")
     ap.add_argument("--min_len", type=int, default=2,
                     help="Drop tracks seen in fewer than this many frames.")
+    ap.add_argument("--min_track_len", type=int, default=3,
+                    help="--in_place only: drop every box of a track detected in fewer than "
+                         "this many frames. 0 keeps them all.")
+    ap.add_argument("--max_fill", type=int, default=3,
+                    help="--in_place only: interpolate a track's box across dropouts of up "
+                         "to this many consecutive frames, so an object the detector loses "
+                         "for a moment does not blink out. 0 leaves the holes.")
     ap.add_argument("--no_fill_gaps", action="store_true",
                     help="Keep detection dropouts instead of interpolating across them.")
     ap.add_argument("--in_place", "--yaw_only", dest="in_place", action="store_true",
@@ -349,7 +447,10 @@ def main():
     data = json.loads(src.read_text())
     frames = sorted(data)
 
-    tracks = associate(frames, data, args.max_dist, args.max_gap,
+    # A dropout can only be filled if the track survived it in the first place,
+    # so association has to look at least as far across a gap as --max_fill does.
+    max_gap = max(args.max_gap, args.max_fill) if args.in_place else args.max_gap
+    tracks = associate(frames, data, args.max_dist, max_gap,
                        cross_class=args.in_place,
                        max_px=args.max_px if args.in_place else None)
 
@@ -358,8 +459,22 @@ def main():
         for frame in frames:
             out[frame]["boxes"] = [list(b) for b in data[frame].get("boxes", [])]
             out[frame]["names"] = list(data[frame].get("names", []))
+            # Copied like the other two: dict() above is shallow, and _drop_slots
+            # pops from these lists.
+            if "scores" in out[frame]:
+                out[frame]["scores"] = list(data[frame]["scores"])
         moved, resized, relabelled = [], [], 0
+        # Slots to delete, per frame index. Collected while filtering and applied
+        # afterwards, because every other write here addresses a box by its
+        # position in the frame's list -- removing one mid-pass would renumber
+        # the ones behind it.
+        dropped = {}
+        fills = []
         for t in tracks:
+            if args.min_track_len and len(t["idx"]) < args.min_track_len:
+                for fi, slot in zip(t["idx"], t["slot"]):
+                    dropped.setdefault(fi, set()).add(slot)
+                continue
             if len(t["idx"]) < 2:
                 continue
             yaws = np.array([b[YAW] for b in t["box"]])
@@ -382,6 +497,7 @@ def main():
                                     for v in (dims / depth).T], axis=1)
                 dims = angular * depth
                 dims = np.maximum(dims, lifted * args.max_shrink)
+            samples = []
             for k, (fi, slot) in enumerate(zip(t["idx"], t["slot"])):
                 row = out[frames[fi]]["boxes"][slot]
                 moved.append(abs(np.angle(np.exp(1j * 2 * (filtered[k] - row[YAW]))) / 2))
@@ -391,6 +507,16 @@ def main():
                 if slot < len(out[frames[fi]]["names"]):
                     relabelled += out[frames[fi]]["names"][slot] != label
                     out[frames[fi]]["names"][slot] = label
+                scores = out[frames[fi]].get("scores", [])
+                samples.append((fi, list(row),
+                                float(scores[slot]) if slot < len(scores) else 1.0))
+            # Built from the rows as just written, so an interpolated box lands
+            # between its neighbours' filtered heading and extent, not between
+            # the raw fits they replaced.
+            fills.extend(_gap_fills(samples, label, args.max_fill))
+
+        removed = _drop_slots(out, frames, dropped)
+        inserted = _insert_fills(out, frames, fills)
         dst.write_text(json.dumps(out))
         moved = np.degrees(moved) if moved else np.zeros(1)
         resized = np.array(resized) if len(resized) else np.zeros(1)
@@ -402,6 +528,10 @@ def main():
         print(f"extents changed:  median {np.median(resized):.0%}, "
               f"p90 {np.percentile(resized, 90):.0%}, max {resized.max():.0%}")
         print(f"boxes relabelled to their track's majority class: {relabelled}")
+        print(f"boxes dropped with tracks shorter than {args.min_track_len} frames: "
+              f"{removed} (in {len(dropped)} frames)")
+        print(f"boxes interpolated across dropouts of up to {args.max_fill} frames: "
+              f"{inserted}")
         print(f"wrote {dst}")
         return
 
