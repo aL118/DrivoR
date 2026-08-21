@@ -59,10 +59,6 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
         bboxes, scores, labels, masks = grounding_sam(
             str(frame_path), categories, box_threshold, text_threshold)
 
-        # If there are no visible objects in a frame, skip it
-        if len(bboxes) == 0:
-            continue
-
         for (box, score, label, mask) in zip(bboxes, scores, labels, masks):
             mask_rle = mask_utils.encode(np.array(mask[0].cpu(), order='F', dtype=np.uint8))
             mask_rle['counts'] = mask_rle['counts'].decode('utf-8')
@@ -76,6 +72,17 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
 
         if save_vis:
             image = cv2.imread(str(frame_path))
+            vis_path = output_dir / "vis" / frame_path.name
+            os.makedirs(vis_path.parent, exist_ok=True)
+            if len(bboxes) == 0:
+                # A frame the detector found nothing in still gets written, as
+                # itself. vis/ is read as a sequence -- flicked through, or
+                # stitched at a fixed frame rate -- and a missing file there is
+                # not "no detections", it is a jump cut, with a quiet stretch
+                # playing back fast. Writing the plain frame says the same thing
+                # without lying about the timing.
+                cv2.imwrite(str(vis_path), image)
+                continue
             output_img = plot_masks_and_boxes(
                 image,
                 preds={"boxes": bboxes, "masks": masks, "labels": labels},
@@ -86,8 +93,6 @@ def predict_frames(grounding_sam: GroundingSAM, frames_dir: Path, output_dir: Pa
                 # rather than failing the whole (GPU-expensive) pass on it.
                 color_palette=defaultdict(lambda: [255, 255, 255], COLOR_PALETTE),
             )
-            vis_path = output_dir / "vis" / frame_path.name
-            os.makedirs(vis_path.parent, exist_ok=True)
             output_img.convert("RGB").save(str(vis_path))
 
     json_save_path = output_dir / "mask_results_preds.json"

@@ -15,7 +15,7 @@
 #SBATCH --partition=gamma
 
 ############################### CONFIG ###############################
-VIDEO="changelane"                 # clip under data/YTB/
+VIDEO="snowcrash"                 # clip under data/YTB/
 RUN="smooth"      # output subdir ("" = clip dir itself)
 
 # Stages to run. 1 = GPU needed, so sbatch this rather than running it here.

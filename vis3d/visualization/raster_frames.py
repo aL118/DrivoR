@@ -215,6 +215,23 @@ def overlay_on_frame(canvas_bgr: np.ndarray, frame_bgr: np.ndarray, alpha: float
     return out
 
 
+def _canvas_hw(boxes_by_frame, frames_dir, frames):
+    """(height, width) to rasterize a frame that lifted to nothing onto.
+
+    Taken from any frame that does carry a camera, since the point map is one
+    resolution for a whole run; only if no frame has one at all does this fall
+    back to reading an image off disk.
+    """
+    for entry in boxes_by_frame.values():
+        if "camera" in entry:
+            return tuple(entry["camera"]["image_hw"])
+    for frame in frames:
+        image = cv2.imread(str(frames_dir / frame)) if frames_dir else None
+        if image is not None:
+            return image.shape[:2]
+    raise ValueError("No camera entry and no readable frame: nothing to size a canvas from.")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Rasterize lift_frames_to_3d.py's 3D boxes onto nightcrash-style frames.")
@@ -250,21 +267,40 @@ def main():
         overlay_dir = output_dir / "vis3d_overlay"
         overlay_dir.mkdir(parents=True, exist_ok=True)
 
+    # Every frame of the clip gets an output, not just the ones that lifted to
+    # something. boxes_3d.json only carries a frame the detector found an object
+    # or a lane in -- on snowcrash that is 318 of 407 -- and 20 more of its
+    # entries are empty, so rendering its keys left 109 holes in a 407-frame
+    # sequence. Nothing downstream tolerates that: frames_to_video.py stitches
+    # whatever files exist at a fixed frame rate, so every hole is a jump cut,
+    # and a stretch with no detections silently plays back fast.
+    #
+    # A frame with nothing to draw is a black canvas, which is the honest answer
+    # -- the raster of a frame in which the pipeline found nothing -- and blends
+    # to the untouched photograph in the overlay.
+    frames = (sorted(p.name for p in frames_dir.iterdir()
+                     if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
+              if frames_dir is not None else sorted(boxes_by_frame))
+    canvas_hw = _canvas_hw(boxes_by_frame, frames_dir, frames)
+
     frame_images = []
-    for frame in sorted(boxes_by_frame):
-        entry = boxes_by_frame[frame]
+    for frame in frames:
+        entry = boxes_by_frame.get(frame, {})
         # .get(): boxes_3d.json files written before traffic lights and lanes
         # were lifted carry boxes only, and still render fine.
+        boxes = entry.get("boxes", [])
         traffic_lights = entry.get("traffic_lights", [])
         lanes = entry.get("lanes", [])
-        if not entry["boxes"] and not traffic_lights and not lanes:
-            continue
         if "camera" not in entry:
-            raise KeyError(
-                f"{output_dir / 'boxes_3d.json'} has no per-frame 'camera' entry. Re-run "
-                "lift_frames_to_3d.py: without it there is no way to render these boxes "
-                "through the camera they were fit in (see this module's docstring).")
-        canvas = render_frame(entry["boxes"], entry["camera"], traffic_lights, lanes)
+            if boxes or traffic_lights or lanes:
+                raise KeyError(
+                    f"{output_dir / 'boxes_3d.json'} has no per-frame 'camera' entry for "
+                    f"{frame}. Re-run lift_frames_to_3d.py: without it there is no way to "
+                    "render these boxes through the camera they were fit in (see this "
+                    "module's docstring).")
+            canvas = np.zeros((*canvas_hw, 3), dtype=np.uint8)
+        else:
+            canvas = render_frame(boxes, entry["camera"], traffic_lights, lanes)
         canvas_bgr = canvas[:, :, ::-1]
         cv2.imwrite(str(vis_dir / frame), canvas_bgr)
         if args.save_video:
@@ -276,9 +312,9 @@ def main():
                 print(f"Warning: {frames_dir / frame} not found, skipping overlay for {frame}")
             else:
                 overlay = overlay_on_frame(canvas_bgr, frame_bgr, args.overlay_alpha)
-                if args.debug:
+                if args.debug and "camera" in entry:
                     # After blending, so the annotations stay full-opacity.
-                    draw_debug_overlay(overlay, entry["boxes"], entry.get("names", []),
+                    draw_debug_overlay(overlay, boxes, entry.get("names", []),
                                        entry["camera"])
                 cv2.imwrite(str(overlay_dir / frame), overlay)
 
