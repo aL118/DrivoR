@@ -10,7 +10,6 @@ def split_video_by_hz_precise(video_path, save_dir, target_hz):
     cap = cv2.VideoCapture(video_path)
 
     period = 1.0 / target_hz
-    next_t = 0.0
     saved = 0
 
     while True:
@@ -20,11 +19,14 @@ def split_video_by_hz_precise(video_path, save_dir, target_hz):
 
         t = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0  # current time in seconds
         
-        if t >= next_t:
+        # saved * period rather than an accumulator: adding `period` each time
+        # compounds float error (0.1 is not representable), which slips the
+        # sample point by a whole source frame partway through a clip and makes
+        # the extracted rate not quite the one requested.
+        if t >= saved * period:
             out_path = os.path.join(save_dir, f"{saved:06d}.jpg")
             cv2.imwrite(out_path, frame)
             saved += 1
-            next_t += period
 
     cap.release()
     print(f"Saved {saved} frames at exactly {target_hz} Hz.")
@@ -36,8 +38,9 @@ def parse_args():
                          help="Path to the source video file.")
     parser.add_argument("--save-dir", dest="save_dir", default=None,
                          help="Directory to save extracted frames (default: <video_dir>/frames).")
-    parser.add_argument("--hz", dest="target_hz", type=float, default=10,
-                         help="Target frame extraction rate in Hz.")
+    parser.add_argument("--hz", dest="target_hz", type=float, default=2,
+                         help="Target frame extraction rate in Hz. Defaults to navsim's "
+                              "own 2 Hz, so a clip needs no subsampling at export.")
     return parser.parse_args()
 
 

@@ -70,8 +70,16 @@ RUN="1"                  # output subdir; "" = clip dir itself
 RUN_STAGE1_MASKS=1       # object masks   -> mask_results_preds.json
 RUN_STAGE1B_LANES=1      # lane dividers  -> lane_masks/
 RUN_STAGE2_DEPTH=1       # point maps     -> samples-pseudodepth/
+RUN_STAGE3_LIFT=1        # lift + raster  -> boxes_3d.json, vis3d/, vis3d_overlay/
+RUN_STAGE4_VO=1          # ego motion     -> ego_poses.txt, ego_trajectory.png
+EXPORT_NAVSIM=1          # navsim log     -> navsim_logs/, sensor_blobs/
 LANE_THRESHOLD=0.5       # lane-line probability cut
 ```
+
+One script runs the whole pipeline: stages 1-3 render the clip, stage 4
+estimates the ego trajectory, and the export writes the navsim-format log from
+both. Every part is independently switchable, so a later pass can re-run just
+the half it needs.
 
 ```bash
 sbatch $BASE/scripts/vis3d/run_render_vis3d.sh
@@ -86,6 +94,9 @@ RUN="2"
 RUN_STAGE1_MASKS=0
 RUN_STAGE1B_LANES=0
 RUN_STAGE2_DEPTH=0
+RUN_STAGE3_LIFT=1        # the one stage being re-run
+RUN_STAGE4_VO=0
+EXPORT_NAVSIM=0
 REUSE_MASKS_FROM="1"     # "" = borrow from the clip dir
 REUSE_LANES_FROM="1"
 REUSE_DEPTH_FROM="1"
@@ -98,6 +109,29 @@ sbatch -J <job_name> $BASE/scripts/vis3d/run_render_vis3d.sh
 
 Reused artifacts are symlinked in. Never enable a stage whose output is linked —
 writes follow symlinks into the run you borrowed from.
+
+A `REUSE_*_FROM` left `""` while the artifact already sits in this run's own
+directory is a no-op, not an error: that is the shape of re-running only the
+ego-motion half over a render that already landed here.
+
+## 3b. Ego motion only
+
+Once the render half is done, the trajectory and the log can be redone alone —
+re-tuning `VO_METHOD`, or picking the export back up after a failed VO run:
+
+```bash
+RUN_STAGE1_MASKS=0
+RUN_STAGE1B_LANES=0
+RUN_STAGE2_DEPTH=0
+RUN_STAGE3_LIFT=0
+RUN_STAGE4_VO=1
+VO_METHOD="openvo"       # pointcloud (CPU, metric) | openvo (GPU, learned)
+EXPORT_NAVSIM=1
+SOURCE_HZ=2              # must match process_ytb.py --hz
+```
+
+`ego_trajectory.png` is written on every VO run and is the check worth making:
+a trajectory can look healthy on average speed while its path is a random walk.
 
 ## 4. Frames to video
 
@@ -126,7 +160,11 @@ beepbeep/
 │   ├── samples-pseudodepth/         # stage 2: 163 × {000000.xyz.npy, 000000.K.npy}
 │   ├── boxes_3d.json                # stage 3
 │   ├── vis3d/                       # stage 3: 163 rasterized jpgs
-│   └── vis3d_overlay/               # stage 3: 163 raster-over-frame jpgs
+│   ├── vis3d_overlay/               # stage 3: 163 raster-over-frame jpgs
+│   ├── ego_poses.txt                # stage 4
+│   ├── ego_trajectory.png           # stage 4: the sanity plot
+│   ├── navsim_logs/                 # export: <split>/<clip>.pkl
+│   └── sensor_blobs/                # export: CAM_F0 links into vis3d/
 └── 2/                               # RUN="2", reusing run 1
     ├── mask_results_preds.json -> ../1/mask_results_preds.json
     ├── lane_masks -> ../1/lane_masks

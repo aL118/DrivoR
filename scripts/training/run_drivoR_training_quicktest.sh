@@ -17,11 +17,23 @@
 #SBATCH --partition=gamma
 
 # --------------------------- UPDATE THIS ---------------------------
-CONFIG_NAME=rasterization_v1
+CONFIG_NAME=crash_quicktest
+CRASH_ROOT=/fs/nexus-projects/sim2real/aliu/DrivoR/CARE
+RUN_EVAL=0
 # --------------------------- UPDATE THIS ---------------------------
 
 SCRIPT_PATH=$(readlink -f "$0")
 EXP_ROOT=/fs/nexus-projects/sim2real/aliu/DrivoR/exp
+
+# The scene filter selects logs by pickle file name, and generate_ras_logs.py
+# names each pickle after its scene token rather than after the clip, so the
+# names cannot be written down in the config -- they are read off the export.
+CRASH_LOGS=$(ls "$CRASH_ROOT"/openscene_meta_datas/*.pkl 2>/dev/null \
+    | xargs -r -n1 basename | sed 's/\.pkl$//' | paste -sd,)
+if [ -z "$CRASH_LOGS" ]; then
+    echo "No logs in $CRASH_ROOT/openscene_meta_datas. Run scripts/data/generate_ras_logs.py first."
+    exit 1
+fi
 
 if [ -z "$SLURM_JOB_ID" ]; then
     EXPERIMENT=$(date +%Y-%m-%d)
@@ -45,8 +57,12 @@ export NAVSIM_TRAIN_METRIC_CACHE="$HOME/navsim/metric_cache_trainval"
 export HYDRA_FULL_ERROR=1
 export PYTHONUNBUFFERED=1
 
-# Dump ~10 model-input images (see drivor_model.py's DEBUG blocks) to check the
-# rasterization change actually reaches the model.
+# Dump ~10 model-input images to scripts/data/rasterized_images to check what the
+# model actually receives. NOTE: the DEBUG blocks these read live in
+# drivor_model_test_images.py, and drivor_agent.py imports plain drivor_model --
+# so as things stand these two exports do nothing. To make them fire, point
+# drivor_agent.py:10 at .drivor_model_test_images (the two files are otherwise
+# identical; the debug code is env-gated and off unless DRIVOR_SAVE_IMAGES=1).
 export DRIVOR_SAVE_IMAGES=1
 export DRIVOR_SAVE_IMAGES_MAX=10
 
@@ -62,6 +78,8 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training_full.py \
     --config-name $CONFIG_NAME \
     'hydra.searchpath=[pkg://navsim.planning.script.config.common,pkg://navsim.planning.script.config.training]' \
     experiment_name=$EXPERIMENT \
+    "train_logs=[$CRASH_LOGS]" \
+    "val_logs=[$CRASH_LOGS]" \
     +trainer.params.devices=1 \
     trainer.params.strategy=auto \
     trainer.params.limit_train_batches=1 \
@@ -69,6 +87,11 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training_full.py \
     agent.num_gpus=1
 
 # Kick off warmup eval on the last epoch checkpoint
+if [ "$RUN_EVAL" != "1" ]; then
+    echo "RUN_EVAL=0, skipping the warmup evaluation."
+    exit 0
+fi
+
 CKPT_DIR=$EXP_ROOT/ke/$EXPERIMENT/$CONFIG_NAME/lightning_logs/version_$SLURM_JOB_ID/checkpoints
 CHECKPOINT=$(find $CKPT_DIR -name "epoch*.ckpt" ! -name "best-*" | sort | tail -1)
 

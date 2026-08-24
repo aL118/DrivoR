@@ -1,0 +1,81 @@
+# Quicktest: train on CARE and nothing else.
+#
+# Same agent as the rasterization experiments (rasterization_v1 -> sim_0.25_add
+# -> sim_0.5_balanced -> drivor_v2: adapter on, perception frozen), with the two
+# data sources that config mixes in switched off, so the only thing feeding the
+# model is scripts/data/generate_ras_logs.py's export.
+#
+# scripts/training/run_drivoR_training_quicktest.sh fills in train_logs/val_logs
+# from whatever pickles are in CARE/openscene_meta_datas -- see below
+# for why they cannot just be left at the nuPlan defaults.
+
+defaults:
+  - rasterization_v1
+  - _self_
+
+# CARE goes in through the *real* data path rather than the sim-mixing
+# path (sim_log_path), even though it is synthetic. Sim mixing sizes itself as a
+# fraction of the real training set -- n_sim = int(sim_data_ratio * len(real)) --
+# so with no real logs it would draw zero sim samples and train on nothing.
+navsim_log_path: /fs/nexus-projects/sim2real/aliu/DrivoR/CARE/openscene_meta_datas
+sensor_blobs_path: /fs/nexus-projects/sim2real/aliu/DrivoR/CARE/sensor_blobs
+
+# No CARLA rows on top of it.
+sim_data_ratio: 0.0
+sim_log_path: null
+sim_sensor_path: null
+
+# ... and no live rasterization either. RasterizedDatasetWrapper re-renders a
+# real scene's cameras from its map and annotations, and these logs have no map
+# (map_location is the clip name, so Scene._build_map_api returns None). The
+# blobs already ARE the rasterized render -- that is what vis3d produced -- so
+# rendering them again is both impossible and pointless here.
+rasterization:
+  enabled: false
+
+# Filled from the export by the launch script; a nuPlan log name would match
+# nothing in CARE. Note what these are matched against: filter_scenes
+# compares the *pickle file name*, and generate_ras_logs.py names each pickle
+# after its scene token (the CARLA tree's convention), not after the clip.
+train_logs: []
+val_logs: []
+
+train_test_split:
+  scene_filter:
+    # has_route must be false: roadblock_ids is empty in these logs (no map, so
+    # no route to look up), and the default filter drops every scene without one.
+    has_route: false
+    # log_names/tokens come from the two lists above, not from navtrain's.
+    log_names: null
+    tokens: null
+    # One 33-frame clip is 20 scenes at 14 frames each -- nothing to cap.
+    max_scenes: null
+    max_samples: null
+
+dataloader:
+  params:
+    # The loader drops the last partial batch, so a batch size above the scene
+    # count would yield zero batches and train on nothing. 4 keeps 5 batches.
+    batch_size: 4
+    num_workers: 4
+    prefetch_factor: 1
+
+trainer:
+  params:
+    # ONE epoch, not max_epochs: 1. drivor_v2 sets train_ckpt_path to the epoch-29
+    # pretrained checkpoint and run_training_full.py passes it to trainer.fit as
+    # ckpt_path, so the run resumes at epoch 30 -- any max_epochs <= 30 is already
+    # satisfied on arrival and Lightning exits without running a single step. The
+    # same +N pattern the other finetune configs use (40 = 10 epochs from 30).
+    max_epochs: 31
+
+agent:
+  scheduler_args:
+    # Steps in the LR schedule are ceil(dataset_size / (batch_size * num_gpus))
+    # * num_epochs, and num_epochs means "epochs in THIS run", not the absolute
+    # end -- pointing it at trainer.params.max_epochs (31) would stretch the
+    # warmup ramp over 31x the real length and hold the LR near 1e-6 the whole
+    # time, the trap sim_0.25_add_fixed.yaml documents. 20 = the scenes this clip
+    # yields; re-measure both if CLIP_RUNS or max_epochs changes.
+    dataset_size: 20
+    num_epochs: 1
