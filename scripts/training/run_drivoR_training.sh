@@ -17,11 +17,20 @@
 #SBATCH --partition=gamma
 
 # --------------------------- UPDATE THIS ---------------------------
-CONFIG_NAME=rasterization_v3_bigger
+CONFIG_NAME=crash_train
+CRASH_ROOT=/fs/nexus-projects/sim2real/aliu/DrivoR/CARE
+RUN_EVAL=1
 # --------------------------- UPDATE THIS ---------------------------
 
 SCRIPT_PATH=$(readlink -f "$0")
 EXP_ROOT=/fs/nexus-projects/sim2real/aliu/DrivoR/exp
+
+CRASH_LOGS=$(ls "$CRASH_ROOT"/openscene_meta_datas/*.pkl 2>/dev/null \
+    | xargs -r -n1 basename | sed 's/\.pkl$//' | paste -sd,)
+if [ -z "$CRASH_LOGS" ]; then
+    echo "No logs in $CRASH_ROOT/openscene_meta_datas. Run scripts/data/generate_ras_logs.py first."
+    exit 1
+fi
 
 if [ -z "$SLURM_JOB_ID" ]; then
     EXPERIMENT=$(date +%Y-%m-%d)
@@ -52,9 +61,18 @@ python $NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_training_full.py \
     --config-path $NAVSIM_DEVKIT_ROOT/my_configs \
     --config-name $CONFIG_NAME \
     'hydra.searchpath=[pkg://navsim.planning.script.config.common,pkg://navsim.planning.script.config.training]' \
-    experiment_name=$EXPERIMENT
+    experiment_name=$EXPERIMENT \
+    "train_logs=[$CRASH_LOGS]" \
+    "val_logs=[$CRASH_LOGS]"
 
-# Kick off warmup eval on the last epoch checkpoint
+# Kick off warmup eval on the last epoch checkpoint. It scores against navsim's
+# warmup split, not against CARE -- these clips have no PDM metric cache, so
+# compute_score returns zeros for their tokens.
+if [ "$RUN_EVAL" != "1" ]; then
+    echo "RUN_EVAL=0, skipping the warmup evaluation."
+    exit 0
+fi
+
 CKPT_DIR=$EXP_ROOT/ke/$EXPERIMENT/$CONFIG_NAME/lightning_logs/version_$SLURM_JOB_ID/checkpoints
 CHECKPOINT=$(find $CKPT_DIR -name "epoch*.ckpt" ! -name "best-*" | sort | tail -1)
 
@@ -100,3 +118,4 @@ python \$NAVSIM_DEVKIT_ROOT/navsim/planning/script/run_pdm_score.py \
     experiment_name=$EXPERIMENT \
     output_dir=$EXP_ROOT/ke/$EXPERIMENT/evaluations/$EVAL_JOB_NAME \
     agent.checkpoint_path=$CHECKPOINT
+EOF

@@ -6,7 +6,7 @@ exist for raw video frames -- and it imports ScenarioRenderer from the
 installed navsim package (so it runs in the navsim/DrivoR env). This instead
 draws lift_frames_to_3d.py's boxes_3d.json with renderer.py's cuboid
 rasterizer directly, so it has no navsim dependency and can run in the same
-env as infer_frames.py/lift_frames_to_3d.py (zs3d).
+env as infer_frames.py/lift_frames_to_3d.py (vis3d).
 
 It deliberately does *not* go through ScenarioRenderer. That class renders
 through navsim's fixed CAM_F0 rig (fx=fy=1545 on a 1920x1120 canvas, plus a

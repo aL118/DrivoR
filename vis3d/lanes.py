@@ -112,6 +112,24 @@ RESAMPLE_STEP = 1.0            # spacing of the extrapolated vertices, metres
 # into one; a lane is ~3.5 m from its neighbour, so this has plenty of margin.
 MERGE_LATERAL_TOLERANCE = 0.7
 
+# ... but lateral agreement alone does not say two fragments are one marking,
+# because the markings that are close enough to agree are exactly the ones that
+# run side by side: a double centre line, a lane line beside the shoulder edge,
+# the two rails of a wide marking split down the middle by the mask. What
+# separates those from a genuine occlusion is where they sit *along* the road.
+# An occluder hides a stretch of paint, so the fragments it leaves lie end to
+# end and hardly overlap in forward distance; two parallel markings overlap
+# over the whole of the shorter one. So a merge is allowed only when the
+# fragments share no more than this fraction of the shorter one's span.
+#
+# Merging a parallel pair does not merely place the line badly -- the merged
+# fragments are sorted by forward distance, which interleaves the two rows of
+# vertices, so the polyline zigzags from one marking to the other and back at
+# every step. buick_nearmiss frame 31 joined two markings 0.5 m apart that
+# overlapped over all 12 m of the shorter, and drew the pair as a 40-rung
+# ladder across the road.
+MAX_MERGE_OVERLAP_FRACTION = 0.25
+
 # Direction is fitted to the whole fragment, except for fragments long enough
 # that their far end is a better guide than a chord across the whole arc. Half
 # of a short fragment is mostly noise: measured on this footage, fitting the
@@ -331,12 +349,30 @@ def _lateral_fit(points: np.ndarray, at_far_end: bool):
     return np.polyfit(ordered[:, 0], ordered[:, 1], 1)
 
 
+def _overlap_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    """Fraction of the shorter fragment's forward span that both cover.
+
+    0 for fragments lying end to end along the road -- the shape an occluded
+    marking leaves -- and 1 for one running alongside the other.
+    """
+    low = max(a[:, 0].min(), b[:, 0].min())
+    high = min(a[:, 0].max(), b[:, 0].max())
+    if high < low:
+        return 0.0
+    shorter = min(np.ptp(a[:, 0]), np.ptp(b[:, 0]))
+    # A fragment with no span at all is a point; it overlaps entirely or not,
+    # and the comparison above has already settled which.
+    return 1.0 if shorter < 1e-6 else min(1.0, (high - low) / shorter)
+
+
 def _merge_fragments(polylines: list) -> list:
     """Joins polylines that are pieces of the same marking.
 
     Two fragments belong together when the far end of one, extended, passes
-    through the other at the other's own forward distances -- which is exactly
-    the situation a vehicle parked over the paint creates.
+    through the other at the other's own forward distances *and* the two do not
+    cover the same stretch of road (MAX_MERGE_OVERLAP_FRACTION) -- which is
+    exactly the situation a vehicle parked over the paint creates, and is not
+    the situation two markings running side by side create.
     """
     remaining = sorted(polylines, key=lambda p: -np.ptp(p[:, 0]))  # longest first: best direction
     merged = []
@@ -353,7 +389,8 @@ def _merge_fragments(polylines: list) -> list:
             unmatched = []
             for candidate in remaining:
                 predicted = np.polyval(fit, candidate[:, 0])
-                if np.median(np.abs(predicted - candidate[:, 1])) <= MERGE_LATERAL_TOLERANCE:
+                if np.median(np.abs(predicted - candidate[:, 1])) <= MERGE_LATERAL_TOLERANCE \
+                        and _overlap_fraction(lane, candidate) <= MAX_MERGE_OVERLAP_FRACTION:
                     lane = np.concatenate([lane, candidate])
                     absorbed = True
                 else:

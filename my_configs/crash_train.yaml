@@ -1,0 +1,24 @@
+# Full run on CARE and nothing else: crash_quicktest's data selection at the
+# size scripts/training/run_drivoR_training.sh runs it -- 8 GPUs, all batches,
+# ten epochs -- rather than the one-batch smoke test.
+#
+# Everything about *what* is loaded is inherited: navsim_log_path /
+# sensor_blobs_path point at the CARE export, sim mixing and live rasterization
+# are both off, and the scene filter is loosened for logs that have no map. See
+# crash_quicktest.yaml for why each of those is the way it is.
+#
+# train_logs/val_logs are still filled in by the launch script from whatever
+# pickles the export left in CARE/openscene_meta_datas.
+
+defaults:
+  - crash_quicktest
+  - _self_
+
+trainer:
+  params:
+    max_epochs: 40
+
+agent:
+  scheduler_args:
+    dataset_size: 149
+    num_epochs: 10

@@ -4,10 +4,10 @@ frames), saving each frame's dense per-pixel point map to disk.
 
 Adapted from infer_unidepth_on_nuscenes.py, but much simpler: there's a single
 uncalibrated camera and no ego pose / multi-camera loop to drive, so this just
-walks the frame files directly. Runs in the dedicated 'unidepth' conda env
-(see scripts/run_infer_unidepth_on_frames.sh) -- UniDepth needs torch>=2.2,
-incompatible with the zs3d env's torch==1.12.1 (pinned there for
-GroundingDINO's CUDA 11.3 custom op).
+walks the frame files directly. Runs in the 'vis3d' env, whose torch 2.2.0 /
+xformers 0.0.24 pins exist for this stage: UniDepth's decoder uses xformers'
+NystromAttention, which xformers deleted after 0.0.24 (see
+scripts/vis3d/requirements.txt).
 """
 import argparse
 from pathlib import Path

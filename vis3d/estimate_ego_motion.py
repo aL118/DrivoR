@@ -16,9 +16,12 @@ metric point map and intrinsics for every frame, and reusing them means the
 trajectory, the boxes and the lanes are all derived from one camera and one
 depth model instead of two that can disagree.
 
-Runs in the 'openvo' env (python 3.9, torch 2.0.1): the model's correlation
-layer is a compiled CUDA extension (openvo/model/correlation_package) whose
-prebuilt .so is cpython-39 only.
+Runs in the 'vis3d' env like every other stage. The model's correlation layer
+is a compiled CUDA extension (openvo/model/correlation_package); it used to be
+distributed as a cpython-39 .so, which is what kept this stage in its own
+py3.9/torch-2.0.1 env. It is now rebuilt against this env's torch -- the source
+needed only a c++14 -> c++17 bump, see
+scripts/vis3d/openvo-correlation-cxx17.patch.
 """
 import argparse
 import json

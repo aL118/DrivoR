@@ -1,13 +1,33 @@
 import argparse
-import cv2
 import os
+import sys
+
+import cv2
 
 
 # Extract video wrt framerate
 
+def open_video(video_path):
+    """cv2.VideoCapture never raises: handed a path that does not exist it
+    returns a capture that simply is not opened, whose FPS reads back as -1.0
+    and whose first read() fails. Every caller downstream then behaves as if the
+    clip were empty rather than missing, so a failed download surfaces as the
+    perfectly calm 'Saved 0 frames'. Fail here instead."""
+    if not os.path.isfile(video_path):
+        sys.exit(f"No such video: {video_path}\n"
+                 f"(if process_ytb.sh just ran, check that the download actually "
+                 f"succeeded -- curl does not create the target directory.)")
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        cap.release()
+        sys.exit(f"Could not open {video_path} ({os.path.getsize(video_path)} bytes). "
+                 f"A truncated or HTML-error-page download looks like this.")
+    return cap
+
+
 def split_video_by_hz_precise(video_path, save_dir, target_hz):
     os.makedirs(save_dir, exist_ok=True)
-    cap = cv2.VideoCapture(video_path)
+    cap = open_video(video_path)
 
     period = 1.0 / target_hz
     saved = 0
@@ -29,6 +49,9 @@ def split_video_by_hz_precise(video_path, save_dir, target_hz):
             saved += 1
 
     cap.release()
+    if saved == 0:
+        sys.exit(f"Decoded 0 frames from {video_path}; the file opened but "
+                 f"yielded no images, so it is very likely truncated.")
     print(f"Saved {saved} frames at exactly {target_hz} Hz.")
 
 
@@ -49,8 +72,8 @@ if __name__ == '__main__':
     save_dir = args.save_dir or os.path.join(os.path.dirname(args.video_path), 'frames')
 
     # measure FPS
-    cap = cv2.VideoCapture(args.video_path)
+    cap = open_video(args.video_path)
     fps = cap.get(cv2.CAP_PROP_FPS)
     cap.release()
-    print(fps)
+    print(f"source fps: {fps}")
     split_video_by_hz_precise(args.video_path, save_dir, args.target_hz)

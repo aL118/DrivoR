@@ -8,11 +8,10 @@ frequently dashed, and a box around one is meaningless. YOLOPv2 has a
 segmentation head trained for exactly this (BDD100K lane lines), so it gives
 a pixel mask directly.
 
-Runs in the 'unidepth' env rather than 'zs3d': the checkpoint is a TorchScript
-module traced with a recent torch, and zs3d is pinned to torch==1.12.1 for
-GroundingDINO's custom CUDA op. That env has no pycocotools, which is why the
-masks are written as PNGs rather than in mask_results_preds.json's RLE format
-(they are also far denser than an object mask, so RLE buys little).
+Runs in the 'vis3d' env like everything else now. The masks are written as
+PNGs rather than in mask_results_preds.json's RLE format -- a historical
+consequence of this stage once living in an env without pycocotools, and kept
+because lane masks are far denser than object masks, so RLE buys little.
 
 Weights: weights/yolopv2.pt, from
 https://github.com/CAIC-AD/YOLOPv2/releases/download/V0.0.1/yolopv2.pt
